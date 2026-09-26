@@ -14,6 +14,7 @@ link_flags = cpp.get_supported_link_arguments('-Wl,--gc-sections')
 if host_machine.system() == 'windows'
   link_flags += ['-static']
 endif
+
 subdir('src/deps/libvgm')
 subdir('src/deps/gme')
 subdir('src/deps/unarr')
@@ -85,6 +86,19 @@ player = static_library('player',
 
   include_directories: [inc, include_directories('src/deps/replays/SidPlay/libsidplayfp', 'src/deps/replays/HighlyAdvanced/mGBA/include')], dependencies: [wavpack, zlib, unarr_dep, threads], link_with: [vgm, gme] + replay_libs,
   c_args: common_flags, cpp_args: common_flags + ['-DM_CORE_GBA', '-DMINIMAL_CORE=3', '-DDISABLE_THREADING', '-DMGBA_STANDALONE'], gnu_symbol_visibility: 'hidden')
+gl_renderer = []
+gl_flags = []
+if get_option('gl33')
+  gl_sources = ['src/deps/imgui/imgui_impl_opengl3.cpp', 'src/glsym/glsym_gl.c', 'src/glsym/rglgen.c', 'src/glsym/glsym_gl11.cpp']
+  gl_renderer = [static_library('imgui-gl33', gl_sources,
+    include_directories: inc, gnu_symbol_visibility: 'hidden')]
+  gl_flags = ['-DDETONATE_GL33']
+endif
+if get_option('gles2')
+  gl_renderer += [static_library('imgui-gles2', 'src/gles2_renderer.cpp', 'src/glsym/gles2_loader.cpp',
+    include_directories: inc, gnu_symbol_visibility: 'hidden')]
+  gl_flags += ['-DDETONATE_GLES2']
+endif
 imgui = static_library('imgui',
   'src/deps/imgui/imgui.cpp', 'src/deps/imgui/imgui_draw.cpp',
   'src/deps/imgui/imgui_tables.cpp', 'src/deps/imgui/imgui_widgets.cpp',
@@ -93,8 +107,8 @@ imgui = static_library('imgui',
 core = shared_library('detonate-libretro',
   'src/libretro.cpp', 'src/imgui_libretro.cpp', 'src/player/imgui_playermenu.cpp',
   name_prefix: '', include_directories: inc,
-  link_with: [player, common, imgui], dependencies: [wavpack, math, threads],
-  cpp_args: ['-DLIBRETRO'], link_args: link_flags,
+  link_with: [player, common, imgui] + gl_renderer, dependencies: [wavpack, math, threads],
+  cpp_args: ['-DLIBRETRO'] + gl_flags, link_args: link_flags,
   gnu_symbol_visibility: 'hidden', install: true,
   install_dir: join_paths(meson.project_source_root(), 'compile_dir'))
 
@@ -112,7 +126,7 @@ if host_machine.system() == 'windows' and not get_option('standalone').disabled(
   endforeach
   standalone = executable('detonate', 'src/standalone/win32_loader.c',
     include_directories: inc, dependencies: native_deps,
-    c_args: ['-Os', '-fno-builtin', '-fno-stack-protector', '-fno-ident',
+    c_args: gl_flags + ['-Os', '-fno-builtin', '-fno-stack-protector', '-fno-ident',
       '-ffunction-sections', '-fno-data-sections', '-Wno-missing-field-initializers'],
     link_args: ['-nostdlib', '-Wl,--entry,' + native_entry, '-Wl,--gc-sections', '-Wl,--strip-all'],
     override_options: ['b_lto=false', 'b_sanitize=none', 'b_coverage=false'],
@@ -122,8 +136,23 @@ elif host_machine.system() != 'windows'
   sdl3 = dependency('sdl3', version: '>=3.2.0', required: get_option('standalone'))
   if sdl3.found()
     standalone = executable('detonate-sdl3', 'src/standalone/sdl_loader.cpp',
-      include_directories: inc, dependencies: sdl3, link_args: link_flags,
+      include_directories: inc, dependencies: sdl3, link_args: link_flags, cpp_args: gl_flags,
       win_subsystem: 'console', install: true,
       install_dir: join_paths(meson.project_source_root(), 'compile_dir'))
+  endif
+endif
+
+# Hardware tests use the SDL host on either platform and require a working display.
+if get_option('gl33') or get_option('gles2')
+  gl_test_sdl = dependency('sdl3', version: '>=3.2.0', required: false)
+  if gl_test_sdl.found()
+    gl_test = executable('hardware-renderer-smoke', 'test/hardware_renderer_smoke.cpp',
+      include_directories: inc, dependencies: gl_test_sdl, cpp_args: gl_flags)
+    foreach renderer : ['gl33', 'gles2']
+      if get_option(renderer)
+        test(renderer + '-render', gl_test, args: [core.full_path(), renderer], depends: core,
+          env: ['SDL_AUDIO_DRIVER=dummy'], suite: renderer, timeout: 60)
+      endif
+    endforeach
   endif
 endif
