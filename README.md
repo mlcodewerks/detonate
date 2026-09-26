@@ -1,26 +1,9 @@
-# detonate
+# Detonate
 
-**Personal** [libretro](https://www.libretro.com) based audio player
+A libretro audio player with a software-rendered Dear ImGui file browser.
+Requires a frontend accepting XRGB8888 software video; no hardware graphics
+context is requested. Video is 1280 x 720 at 60 Hz, with stereo 44.1 kHz audio.
+Windows/MSYS2 and Linux builds use C++20, Meson and Ninja.
 
-![Screenshot 2025-02-23 092330](https://github.com/user-attachments/assets/00ba0303-b477-49df-b5ae-1f89113c6ece)
+<img width="1282" height="752" alt="Screenshot 2026-09-22 020004" src="https://github.com/user-attachments/assets/e0625bfe-ded1-4835-81de-fa4f1938ee51" />
 
-
-* **x86 CPUs w/SSE4.1 and above, potentially NEON**.
-* **OGL 3.3/GLES2 and above, subject to change**
-* **Win8.1 and above/Linux**
-* **GCC/G++ with C++17 support**
-
-
-## With?
-* MP3/FLAC/WAV/Vorbis/Opus/Musepack/WavPack/AAC decoding
-* Tracker module (XM/S3M/IT/MOD) playback
-* Sample accurate seeking
-* dear-imgui based file browser
-
-## How?
-
-* libretro
-* dear-imgui
-* Meson
-* MSYS2 on Windows
-* Visual Studio Code
