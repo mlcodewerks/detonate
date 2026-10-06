@@ -3,6 +3,7 @@
 #include "imgui_libretro.h"
 #include "imgui_sw.hpp"
 #include "audiodecode.h"
+#include "player/replayer_settings.h"
 #include "archive_reader.h"
 #include <algorithm>
 #include <array>
@@ -21,10 +22,12 @@ extern retro_environment_t environ_cb;
 #include "gles2_renderer.h"
 #endif
 #ifdef DETONATE_HW
+#include "shader_renderer.h"
 static retro_hw_render_callback hw{};
 static bool hardware = false, gl_ready = false, use_gles2 = false;
 static void destroy_renderer(bool lost)
 {
+    shader_renderer_shutdown(lost);
     if (!gl_ready) return;
 #ifdef DETONATE_GLES2
     if (use_gles2) gles2_shutdown(lost);
@@ -61,6 +64,8 @@ static void context_reset()
         std::fprintf(stderr, "Detonate: unable to initialize %s renderer.\n", use_gles2 ? "GLES2" : "OpenGL 3.3");
         environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, nullptr);
     }
+    else if (!shader_renderer_init(hw.get_proc_address, use_gles2))
+        std::fprintf(stderr, "Detonate: shader visualization entry points unavailable.\n");
 }
 #endif
 
@@ -141,7 +146,16 @@ RETRO_API void retro_set_input_state(retro_input_state_t cb)
 {
     input_state_cb = cb;
 }
-RETRO_API void retro_init() {}
+RETRO_API void retro_init()
+{
+    const char *directory = nullptr;
+    if (environ_cb) environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &directory);
+    std::error_code ec;
+    auto path = directory && *directory ? std::filesystem::u8path(directory) : std::filesystem::current_path(ec);
+    std::string error;
+    if (!replayer_settings::load(path / "detonate-replayers.ini", error))
+        std::fprintf(stderr, "Detonate: %s\n", error.c_str());
+}
 RETRO_API void retro_deinit()
 {
     menus_wait();

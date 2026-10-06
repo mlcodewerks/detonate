@@ -31,3 +31,9 @@ directory, then run (7-Zip 26.02 was used):
 ```
 
 The ZIP uses Deflate; the solid 7z uses LZMA2. No archiver is needed to run tests.
+
+## PreTracker self-test
+
+`retrovert_selftest.prt` is the MIT-licensed generated playback fixture from
+[retrovertapp/playback-pretracker revision c8a4cdc](https://github.com/retrovertapp/playback-pretracker/blob/c8a4cdc7de3319e2f8d2e02d0b6fbd09e3cf5f4d/fixtures/retrovert_selftest.prt).
+See `src/deps/replays/PreTracker/pretracker/LICENSE` for attribution.

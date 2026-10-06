@@ -85,6 +85,11 @@ int main(int argc, char **argv)
                 check(std::string(version_text).starts_with("OpenGL ES"), "Expected an ES context");
             std::printf("%s: %s\n", argv[2], version_text);
             check(app.load(""), "Load browser");
+            app.frame();
+            check(app.keyboard.callback != nullptr, "Keyboard callback");
+            app.keyboard.callback(true, RETROK_F4, 0, 0);
+            app.frame();
+            app.keyboard.callback(false, RETROK_F4, 0, 0);
             check_frame(app);
             check(app.load(""), "Reload browser");
             check_frame(app);

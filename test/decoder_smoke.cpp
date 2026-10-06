@@ -1,7 +1,8 @@
 #include "audiodecode.h"
 #include "visualization.h"
 #include "decoder_base.h"
-#include <formats/rmodtracker.h>
+#include <libopenmpt/libopenmpt.hpp>
+#include <sstream>
 #include "libretro.h"
 #include "dr_wav.h"
 #include <algorithm>
@@ -111,19 +112,20 @@ static void check_module_loop(const std::filesystem::path &path)
     decoder->set_loop(true);
     check(decoder->seek(position), "seek to loop boundary");
     const auto bytes = read_audio_file(filename.c_str());
-    std::unique_ptr<rmodtracker, decltype(&rmodtracker_close)> reference(
-        rmodtracker_open_memory_rate(bytes.data(), bytes.size(), int(rate)), rmodtracker_close);
-    const int frame = int(uint64_t(position) * unsigned(rate) / 1000);
-    check(reference && rmodtracker_seek(reference.get(), frame) == frame, "reference seeks to same boundary");
+    std::ostringstream log;
+    openmpt::module reference(bytes, log, {{"seek.sync_samples", "1"}});
+    reference.select_subsong(0);
+    reference.set_repeat_count(-1);
+    reference.set_position_seconds(double(position) / 1000);
     for (int i = 0; i < 8; ++i)
     {
         unsigned count = 997;
         float *audio = nullptr;
         decoder->mix(audio, count);
         std::vector<float> expected(997 * 2);
-        check(count == 997 && rmodtracker_get_samples_float_interleaved(reference.get(), expected.data(), 997) == 997,
+        check(count == 997 && reference.read_interleaved_stereo(int(rate), 997, expected.data()) == 997,
               "loop produces full blocks beyond duration");
-        check(std::equal(expected.begin(), expected.end(), audio), "native loop preserves tracker state without rewinding");
+        check(std::equal(expected.begin(), expected.end(), audio), "native OpenMPT loop preserves tracker state without rewinding");
     }
     decoder->set_loop(false);
     unsigned count = 512;
