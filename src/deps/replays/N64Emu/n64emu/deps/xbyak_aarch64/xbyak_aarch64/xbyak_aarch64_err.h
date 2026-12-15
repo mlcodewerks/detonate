@@ -1,0 +1,65 @@
+#pragma once
+/*
+ * Copyright 2019-2023 FUJITSU LIMITED
+ * Copyright 2026 Arm Ltd. and affiliates
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ * See ../../../LICENSE for the license terms.
+ */
+#include <exception>
+
+namespace Xbyak_aarch64 {
+
+enum {
+  ERR_NONE = 0,
+  ERR_CODE_IS_TOO_BIG,           // use at CodeArray
+  ERR_LABEL_IS_REDEFINED,        // use at LabelMgr
+  ERR_LABEL_IS_TOO_FAR,          // use at CodeGenerator
+  ERR_LABEL_IS_NOT_FOUND,        // use at LabelMgr
+  ERR_BAD_PARAMETER,             // use at CodeArray
+  ERR_CANT_PROTECT,              // use at CodeArray
+  ERR_OFFSET_IS_TOO_BIG,         // use at CodeArray
+  ERR_CANT_ALLOC,                // use at CodeArray
+  ERR_LABEL_ISNOT_SET_BY_L,      // use at LabelMgr
+  ERR_LABEL_IS_ALREADY_SET_BY_L, // use at LabelMgr
+  ERR_INTERNAL,                  // use at Error
+  ERR_ILLEGAL_REG_IDX,           // use at CodeGenerator
+  ERR_ILLEGAL_REG_ELEM_IDX,      // use at CodeGenerator
+  ERR_ILLEGAL_PREDICATE_TYPE,    // use at CodeGenerator
+  ERR_ILLEGAL_IMM_RANGE,         // use at CodeGenerator
+  ERR_ILLEGAL_IMM_VALUE,         // use at CodeGenerator
+  ERR_ILLEGAL_IMM_COND,          // use at CodeGenerator
+  ERR_ILLEGAL_SHMOD,             // use at CodeGenerator
+  ERR_ILLEGAL_EXTMOD,            // use at CodeGenerator
+  ERR_ILLEGAL_COND,              // use at CodeGenerator
+  ERR_ILLEGAL_BARRIER_OPT,       // use at CodeGenerator
+  ERR_ILLEGAL_CONST_RANGE,       // use at CodeGenerator
+  ERR_ILLEGAL_CONST_VALUE,       // use at CodeGenerator
+  ERR_ILLEGAL_CONST_COND,        // use at CodeGenerator
+  ERR_ILLEGAL_TYPE,
+  ERR_BAD_ALIGN,
+  ERR_BAD_ADDRESSING,
+  ERR_BAD_SCALE,
+  ERR_MUNMAP,
+  ERR_RM_REG_NOT_IN_USE,
+  ERR_RM_REG_IN_USE,
+  ERR_RM_NO_UNALLOCATED_REG,
+  ERR_RM_ILLEGAL_REG_FAMILY,
+  ERR_RM_REG_NOT_TRACKED,
+  ERR_RM_REG_ALREADY_TRACKED,
+  ERR_RM_BAD_SCOPE,
+};
+
+class Error : public std::exception {
+  int err_;
+  const char *msg_;
+
+public:
+  explicit Error(int err);
+  operator int() const { return err_; }
+  const char *what() const throw() { return msg_; }
+};
+
+inline const char *ConvertErrorToString(const Error &err) { return err.what(); }
+
+} // namespace Xbyak_aarch64

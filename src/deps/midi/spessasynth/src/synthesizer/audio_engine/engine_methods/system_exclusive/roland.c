@@ -28,6 +28,7 @@ extern void ss_channel_set_custom_controller(SS_MIDIChannel *ch, SS_CustomContro
 extern void ss_channel_set_tuning(SS_MIDIChannel *ch, double cents);
 extern void ss_processor_set_midi_volume(SS_Processor *proc, double volume);
 extern void ss_channel_set_pitch_wheel_range(SS_MIDIChannel *ch, int value);
+extern void ss_channel_set_modulation_depth(SS_MIDIChannel *ch, double cents);
 
 /*
  * Handles a Roland GS system exclusive
@@ -56,14 +57,53 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 				const uint8_t data = syx[7] > 127 ? 127 : syx[7];
 
 				/* SYSTEM MODE SET */
-				if(a1 == 0 && a2 == 0 && a3 == 0x7f && data == 0x00) {
-					proc->midi_params.system = SS_SYSTEM_GS;
-					ss_processor_system_reset(proc);
+				if(a1 == 0 && a2 == 0 && a3 == 0x7f && (data == 0x00 || data == 0x01)) {
+					/* m = 1 (double module) also grows the part list to 32
+					 * upstream; the C port's channel count is fixed, but the
+					 * reset applies either way. */
+					ss_processor_system_reset_to(proc, SS_SYSTEM_GS);
 					return;
 				}
 
+				/* GM only receives the mode messages (the GS mode set below);
+				 * every other GS parameter, part mode included, is ignored
+				 * while the system is GM. */
+				if(proc->midi_params.system == SS_SYSTEM_GM &&
+				   !(a1 == 0x40 && a2 == 0x00 && a3 == 0x7f)) return;
+
+				/* User drum set parameter (address 21 dd kk). */
+				if(a1 == 0x21) {
+					/* userDrumLock, not drumLock: locking a part's drum parameters
+					 * does not lock the kit bindings themselves. */
+					if(proc->system_params.user_drum_lock) return;
+					const int drum_set = a2 >> 4;
+					const int midi_note = a3;
+					const int command = a2 & 0x0f;
+					if(drum_set >= SS_USER_DRUM_SET_COUNT || midi_note > 127) return;
+					SS_UserDrumKey *key = &proc->user_drum_sets[drum_set].keys[midi_note];
+					switch(command) {
+						case 0x0: /* set name: display only */ return;
+						/* Relative to 60 here, not 64 like NRPN. */
+						case 0x1: key->pitch_coarse = (int)data - 60; return;
+						case 0x2: key->level = data; return;
+						case 0x3: key->assign_group = data; return;
+						case 0x4: key->pan = data; return;
+						case 0x5: key->reverb_send = data; return;
+						case 0x6: key->chorus_send = data; return;
+						case 0x7: key->rx_note_off = data == 1; return;
+						case 0x8: key->rx_note_on = data == 1; return;
+						case 0x9: key->variation_send = data; return;
+						case 0xa: key->source_drum_set = data; return;
+						case 0xb: key->program = data; return;
+						case 0xc: key->source_note = data; return;
+						default: return;
+					}
+				}
+
 				/* Patch parameter */
-				if(a1 == 0x40) {
+				if(a1 == 0x40 || a1 == 0x50) {
+					/* 50 means BLOCK B (+16 channels). Testcase: 95043-2.KYC.mid */
+					if(a1 == 0x50) channel_offset += 16;
 					/* System parameter */
 					if(a2 == 0x00) {
 						switch(a3) {
@@ -103,12 +143,10 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 								/* GS mode */
 								if(data == 0x00) {
 									/* This is a GS reset */
-									proc->midi_params.system = SS_SYSTEM_GS;
-									ss_processor_system_reset(proc);
+									ss_processor_system_reset_to(proc, SS_SYSTEM_GS);
 								} else if(data == 0x7f) {
 									/* GS mode off */
-									proc->midi_params.system = SS_SYSTEM_GM;
-									ss_processor_system_reset(proc);
+									ss_processor_system_reset_to(proc, SS_SYSTEM_GM);
 								}
 								break;
 						}
@@ -257,8 +295,35 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 						return;
 					}
 
+					/* Equalizer */
+					if(a2 == 0x02) {
+						/* Disable equalizer editing if locked */
+						if(proc->system_params.equalizer_lock) return;
+						if(!proc->equalizer) return;
+						switch(a3) {
+							default:
+								return;
+							case 0x00: /* Low frequency: 0 = 225 Hz, 1 = 425 Hz */
+								ss_gs_equalizer_set_low_frequency(proc->equalizer, data);
+								break;
+							case 0x01: /* Low gain, 64 is unity */
+								ss_gs_equalizer_set_low_gain(proc->equalizer, data);
+								break;
+							case 0x02: /* High frequency: 0 = 3000 Hz, 1 = 6000 Hz */
+								ss_gs_equalizer_set_high_frequency(proc->equalizer, data);
+								break;
+							case 0x03: /* High gain, 64 is unity */
+								ss_gs_equalizer_set_high_gain(proc->equalizer, data);
+								break;
+						}
+						return;
+					}
+
 					/* EFX Parameter */
 					if(a2 == 0x03) {
+						/* Locking the EFX blocks this whole group upstream, the
+						 * parameter writes, the type change and the sends. */
+						if(proc->system_params.insertion_effect_lock) return;
 						if(a3 >= 0x03 && a3 <= 0x16) {
 							if(proc->insertion) {
 								proc->insertion->set_parameter(proc->insertion, (int)a3, (int)data);
@@ -266,7 +331,9 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 							return;
 						} else if(a3 >= 0x17 && a3 <= 0x19) {
 							if(proc->insertion) {
-								const float valueNormalized = ((float)data / 127.0f) * EFX_SENDS_GAIN_CORRECTION;
+								/* Upstream keeps the raw 0-127 level and normalizes as
+								 * (level/128)*correction in process(), not /127. */
+								const double valueNormalized = ((double)data / 128.0) * EFX_SENDS_GAIN_CORRECTION;
 								if(a3 == 0x17)
 									proc->insertion->send_level_to_reverb = valueNormalized;
 								else if(a3 == 0x18)
@@ -276,6 +343,30 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 									proc->insertion->send_level_to_delay = valueNormalized;
 								}
 							}
+							return;
+						} else if(a3 >= 0x1b && a3 <= 0x1e) {
+							/* EFX CONTROL SOURCE 1/2 and their depths.  The offsets
+							 * are not recomputed here: like Sound Canvas VA, a new
+							 * depth applies from the next matching controller on. */
+							switch(a3) {
+								case 0x1b:
+									proc->efx_control_source1 = data;
+									break;
+								case 0x1c:
+									proc->efx_control_depth1 = data;
+									break;
+								case 0x1d:
+									proc->efx_control_source2 = data;
+									break;
+								default:
+									proc->efx_control_depth2 = data;
+									break;
+							}
+							return;
+						} else if(a3 == 0x1f) {
+							/* EFX send EQ switch: 0 is off, anything else is on */
+							if(proc->insertion)
+								proc->insertion->send_eq_switch = data != 0;
 							return;
 						}
 
@@ -288,8 +379,12 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 							if(!proc->insertion)
 								proc->insertion = ss_insertion_create(0x0000, proc->sample_rate, SS_MAX_SOUND_CHUNK);
 							if(proc->insertion) {
+								/* The control offsets carry over to the new type, and
+								 * go in before its reset -- which settles a rotary's
+								 * rotors at the speed those offsets select. */
+								ss_processor_apply_efx_control(proc);
 								proc->insertion->reset(proc->insertion);
-								proc->insertion->send_level_to_reverb = (40.0f / 127.0f) * EFX_SENDS_GAIN_CORRECTION;
+								proc->insertion->send_level_to_reverb = (40.0 / 128.0) * EFX_SENDS_GAIN_CORRECTION;
 								proc->insertion->send_level_to_chorus = 0.0f;
 								proc->insertion->send_level_to_delay = 0.0f;
 							}
@@ -342,9 +437,7 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 
 								case 0x15: {
 									/* This is the Use for Drum Part sysex (multiple drums) */
-									mch->midi_params.drum_map = data;
-									const bool is_drums = data > 0; /* If set to other than 0, is a drum channel */
-									mch->drum_channel = is_drums;
+									ss_channel_set_part_mode(mch, (int)data);
 									break;
 								}
 
@@ -503,67 +596,41 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 
 						SS_MIDIChannel *mch = proc->midi_channels[channel_idx];
 
-						switch(a3 & 0xf0) {
-							default:
-								/* Not recognized */
-								break;
+						{
+							const int source = a3 >> 4;
+							const int destination = a3 & 0x0f;
+							if(source > SS_MTX_SRC_CC2 ||
+							   destination > SS_MTX_DST_LFO2_AMPLITUDE)
+								return;
 
-							case 0x00: {
-								/* Modulation wheel */
-								if((a3 & 0x0f) == 0x04) {
-									/* LFO1 Pitch depth
-									 * Special case:
-									 * If the source is a mod wheel, it's a strange way of setting the modulation depth
-									 * Testcase: J-Cycle.mid (it affects gm.dls which uses LFO1 for modulation)
-									 */
-									const float cents = ((float)data / 127.0f) * 600.0f;
-									mch->custom_controllers[SS_CUSTOM_CTRL_MODULATION_MULTIPLIER] = cents / 50.0f;
-									break;
-								}
-								ss_dynamic_modulator_system_setup_receiver(&mch->dms, a3, data, SS_MIDCON_MODULATION_WHEEL, false);
-								break;
+							if(source == SS_MTX_SRC_MOD_WHEEL &&
+							   destination == SS_MTX_DST_LFO1_PITCH) {
+								/* LFO1 pitch depth from the mod wheel is a strange way
+								 * of setting the modulation depth. Testcase: J-Cycle.mid */
+								/* The data is in 5 cent steps: 6.4 = 128 / 20 converts it to the 1/128-semitone
+								 * unit RPN 5 uses, then / 1.28 to cents. */
+								const int mod_range = (int)(6.4 * (double)data + 0.5);
+								ss_channel_set_modulation_depth(mch, (double)mod_range / 1.28);
+								return;
+							}
+							if(source == SS_MTX_SRC_PITCH_WHEEL &&
+							   destination == SS_MTX_DST_PITCH) {
+								/* Pitch wheel pitch control sets the pitch wheel range.
+								 * Testcase: th07_03.mid (issue #154)
+								 * A control below the centre gives no bend at all: SC-55
+								 * does it, SC-88Pro doesn't, and reverse pitch bend isn't
+								 * worth emulating, so the range clamps to 0..24. */
+								int range = (int)data - 64;
+								if(range < 0) range = 0;
+								if(range > 24) range = 24;
+								ss_channel_set_pitch_wheel_range(mch, range * 128);
+								return;
 							}
 
-							case 0x10: {
-								/* Pitch wheel */
-								if((a3 & 0x0f) == 0x00) {
-									/* See https://github.com/spessasus/SpessaSynth/issues/154
-									 * Pitch control
-									 * Special case:
-									 * If the source is a pitch wheel, it's a strange way of setting the pitch wheel range
-									 * Testcase: th07_03.mid
-									 */
-									const int centeredValue = (int)data - 64;
-									ss_channel_set_pitch_wheel_range(mch, centeredValue * 128);
-									break;
-								}
-								ss_dynamic_modulator_system_setup_receiver(&mch->dms, a3, data, NON_CC_INDEX_OFFSET + SS_MODSRC_PITCH_WHEEL, true);
-								break;
-							}
-
-							case 0x20: {
-								/* Channel pressure */
-								ss_dynamic_modulator_system_setup_receiver(&mch->dms, a3, data, NON_CC_INDEX_OFFSET + SS_MODSRC_CHANNEL_PRESSURE, false);
-								break;
-							}
-
-							case 0x30: {
-								/* Poly pressure */
-								ss_dynamic_modulator_system_setup_receiver(&mch->dms, a3, data, NON_CC_INDEX_OFFSET + SS_MODSRC_POLY_PRESSURE, false);
-								break;
-							}
-
-							case 0x40: {
-								/* CC1 */
-								ss_dynamic_modulator_system_setup_receiver(&mch->dms, a3, data, mch->midi_params.cc1, false);
-								break;
-							}
-
-							case 0x50: {
-								/* CC2 */
-								ss_dynamic_modulator_system_setup_receiver(&mch->dms, a3, data, mch->midi_params.cc2, false);
-								break;
-							}
+							ss_controller_matrix_set_cell(&mch->matrix, false,
+							                              (SS_MatrixSource)source,
+							                              (SS_MatrixDestination)destination, data);
+							ss_channel_recompute_matrix(mch);
 						}
 						return;
 					}
@@ -587,9 +654,17 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 								break;
 
 							case 0x00:
-							case 0x01:
 								/* Tone map number (cc32) */
 								ss_channel_controller(mch, SS_MIDCON_BANK_SELECT_LSB, data, t);
+								break;
+
+							case 0x01:
+								/* TONE MAP-0 NUMBER is known but not handled upstream */
+								break;
+
+							case 0x20:
+								/* Equalizer on/off for this part */
+								mch->midi_params.eq_enabled = data == 1;
 								break;
 
 							case 0x22: {
@@ -605,8 +680,10 @@ void ss_sysex_roland(SS_Processor *proc, const uint8_t *syx, size_t len, double 
 				}
 
 				/* Drum setup */
-				if(a1 == 0x41) {
-					const int map = (a2 >> 4) + 1;
+				if(a1 == 0x41 || a1 == 0x51) {
+					/* 0x51 is block B: the same setup for parts 17 and up. */
+					if(proc->system_params.drum_lock) return;
+					const int map = (a2 >> 4) + SS_DEFAULT_GS_DRUM_MAP;
 					const int drum_key = a3;
 					const int param = a2 & 0x0f;
 					switch(param) {

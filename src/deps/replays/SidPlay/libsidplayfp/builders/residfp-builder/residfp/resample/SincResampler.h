@@ -78,7 +78,7 @@ private:
 
     SampleI32 outputValue = { 0, 0 };
 
-    int32_t sample[2][RINGSIZE * 2];
+    int32_t sample[2][RINGSIZE * 2] = {};
 
 private:
     SampleI32 fir(int subcycle);

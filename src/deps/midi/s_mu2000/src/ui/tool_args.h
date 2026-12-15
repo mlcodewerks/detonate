@@ -44,6 +44,8 @@ inline void print_usage()
                                     "        [--master-window] also open the master window (double-click the master row)\n"
                                     "        [--sampling-window] also open the sampling window\n"
                                     "        [--player-window] also open the MIDI player window\n"
+                                    "        [--board-window] also open the plug-in boards window\n"
+                                    "        [--keyboard-window] also open the keyboard window\n"
                                     "        [--lang ja|en] language (else lang= in editor.ini, else the locale: Japanese iff it says ja)\n"
                                     "        [--help]      show this help\n"
                                     "        gui --dump-layout panel.txt   write out the current layout\n"
@@ -58,6 +60,7 @@ struct tool_args {
 	int in_dev[5] = { -2, -2, -2, -2, -2 };   // -2 unset (remembered), -1 unused
 	int mout_dev = -2, moutb_dev = -2, moutmu_dev = -2;
 	bool usb_host = true;                  // HOST SELECT = USB (ports C/D work)
+	bool latency_given = false;
 	int latency = 30;                      // preset per backend before parsing
 	int win_w = 1000, win_h = 400;
 	bool size_given = false;
@@ -129,7 +132,7 @@ inline int parse_tool_args(int argc, char **argv, tool_args &a,
 			a.mout_dev = a.moutb_dev = a.moutmu_dev = -1;
 			a.nomidi = true;
 		}
-		else if (!std::strcmp(argv[i], "--latency") && i + 1 < argc) a.latency = std::atoi(argv[++i]);
+		else if (!std::strcmp(argv[i], "--latency") && i + 1 < argc) { a.latency = std::atoi(argv[++i]); a.latency_given = true; }
 		else if (consume_engine_option(argv[i], eng_opts)) {}
 		else if (consume_output_option(argv, argc, i, out_opts)) {}
 		else if (consume_window_option(argv[i], win_opts)) {}

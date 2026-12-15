@@ -2,42 +2,32 @@
 	"version": "2.0.0",
 	"tasks": [
 		{
-			
-			"windows": {
-				"command": "C:\\msys64\\usr\\bin\\bash.exe",
-				"args": [
-					"--login", "-i",
-					"./cli_build.sh"
-				],
-				"options": {
-					"env": {
-						"PATH": "C:\\msys64\\usr\\bin;C:\\msys64\\mingw64\\bin",
-						"MSYSTEM": "MINGW64",
-						"CHERE_INVOKING": "1",
-						"MSYS2_PATH_TYPE": "inherit"
-					},
-				},
-			},
-			"linux": {
-				"args": [
-					"./cli_build.sh"
-				],
-				"command": "/bin/bash"
-			},
+			"label": "build",
+			"type": "process",
+			"command": "/bin/bash",
+			"args": ["./cli_build.sh"],
 			"options": {
+				"cwd": "${workspaceFolder}",
 				"env": {
 					"LANG": "C.UTF-8",
-					"PYTHONUNBUFFERD": "1",
-					"MSYSTEM": "MINGW64",
-					"CHERE_INVOKING": "1"
+					"PYTHONUNBUFFERED": "1"
 				}
 			},
-			"label": "build",
+			"windows": {
+				"command": "C:\\msys64\\usr\\bin\\bash.exe",
+				"options": {
+					"env": {
+						"MSYSTEM": "UCRT64",
+						"PATH": "C:\\msys64\\ucrt64\\bin;C:\\msys64\\usr\\bin;${env:PATH}",
+						"PKG_CONFIG_PATH": "${workspaceFolder}/.upstream/packages/refresh-root/ucrt64/lib/pkgconfig;${env:PKG_CONFIG_PATH}"
+					}
+				}
+			},
 			"problemMatcher": {
 				"owner": "cpp",
 				"fileLocation": [
 					"relative",
-					"${workspaceRoot}/builddir"
+					"${workspaceFolder}/builddir"
 				],
 				"pattern": {
 					"regexp": "^(.*):(\\d+):(\\d+):\\s+(warning|error|fatal error):\\s+(.*)$",
@@ -54,56 +44,9 @@
 			}
 		},
 		{
-			
-			"windows": {
-				"command": "C:\\msys64\\usr\\bin\\bash.exe",
-				"args": [
-					"--login", "-i",
-					"./cli_build.sh"
-				],
-				"options": {
-					"env": {
-						"PATH": "C:\\msys64\\usr\\bin;C:\\msys64\\mingw64\\bin",
-						"MSYSTEM": "MINGW64",
-						"CHERE_INVOKING": "1",
-						"MSYS2_PATH_TYPE": "inherit"
-					},
-				},
-			},
-			"linux": {
-				"args": [
-					"./cli_build.sh"
-				],
-				"command": "/bin/bash"
-			},
-			"options": {
-				"env": {
-					"LANG": "C.UTF-8",
-					"PYTHONUNBUFFERD": "1",
-					"MSYSTEM": "MINGW64",
-					"CHERE_INVOKING": "1"
-				}
-			},
 			"label": "builddbg",
-			"problemMatcher": {
-				"owner": "cpp",
-				"fileLocation": [
-					"relative",
-					"${workspaceRoot}/builddir"
-				],
-				"pattern": {
-					"regexp": "^(.*):(\\d+):(\\d+):\\s+(warning|error|fatal error):\\s+(.*)$",
-					"file": 1,
-					"line": 2,
-					"column": 3,
-					"severity": 4,
-					"message": 5
-				}
-			},
-			"group": {
-				"kind": "none",
-				"isDefault": true
-			}
-		},
+			"dependsOn": "build",
+			"problemMatcher": []
+		}
 	]
 }

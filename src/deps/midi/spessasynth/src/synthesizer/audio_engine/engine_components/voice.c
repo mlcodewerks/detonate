@@ -27,12 +27,13 @@ extern void ss_lowpass_filter_init(SS_LowpassFilter *f, uint32_t sr);
                                            bool is_in_release,
                                            double release_start_time,
                                            double start_time);*/
-/*extern void ss_modulation_envelope_recalculate(SS_ModulationEnvelope *env,
+extern void ss_modulation_envelope_recalculate(SS_ModulationEnvelope *env,
+                                               const SS_ModulationEnvelopeGens *gens,
                                                const int16_t *mod_gens,
                                                int midi_note,
                                                bool is_in_release,
                                                double release_start_time,
-                                               double start_time);*/
+                                               double start_time);
 
 /* ── Pool ────────────────────────────────────────────────────────────────── */
 
@@ -97,8 +98,7 @@ SS_Voice *ss_voice_create(SS_Processor *proc,
                           int midi_note, int velocity,
                           double current_time, int target_key, int sound_bank_key,
                           const int16_t *generators,
-                          const SS_Modulator *modulators, size_t mod_count,
-                          const SS_DynamicModulatorSystem *dms) {
+                          const SS_Modulator *modulators, size_t mod_count) {
 	SS_Voice *v = ss_voice_pool_acquire(proc);
 	if(!v) return NULL;
 
@@ -118,6 +118,8 @@ SS_Voice *ss_voice_create(SS_Processor *proc,
 	/* Match TypeScript Voice.setup(): vibLfoPhase = modLfoPhase = 0.25 */
 	v->vib_lfo_phase = 0.25f;
 	v->mod_lfo_phase = 0.25f;
+	v->vib_lfo_fade = 0.0;
+	v->mod_lfo_fade = 0.0;
 	v->reverb_send = 1.0f;
 	v->chorus_send = 1.0f;
 	v->delay_send = 1.0f;
@@ -133,7 +135,8 @@ SS_Voice *ss_voice_create(SS_Processor *proc,
 		 * Don't disable on release mode. Testcase:
 		 * https://github.com/spessasus/SpessaSynth/issues/174
 		 */
-		if(v->sample.looping_mode == SS_LOOP_LOOP || v->sample.looping_mode == SS_LOOP_LOOP_RELEASE) {
+		if(v->sample.looping_mode == SS_LOOP_LOOP || v->sample.looping_mode == SS_LOOP_LOOP_RELEASE ||
+		   v->sample.looping_mode == SS_LOOP_ALTERNATING) {
 			v->sample.looping_mode = SS_LOOP_NONE;
 			v->sample.is_looping = false;
 		}
@@ -144,40 +147,22 @@ SS_Voice *ss_voice_create(SS_Processor *proc,
 
 	v->exclusive_class = generators[SS_GEN_EXCLUSIVE_CLASS];
 
-	/* Copy modulators.  A recycled voice keeps its modulator buffer between
-	 * uses; only grow it when this note needs more slots than before. */
-	if(mod_count > 0 || dms->is_active) {
-		size_t max_mod_count = mod_count + (dms->is_active ? dms->modulator_count : 0);
-		size_t adjusted_mod_count = mod_count;
-		if(v->modulator_capacity < max_mod_count) {
+	/* Copy the zone modulators. The GS/XG controller matrix is no longer a
+	 * set of voice modulators; render_voice reads its outputs directly.
+	 * A recycled voice keeps its buffer; only grow it when needed. */
+	if(mod_count > 0) {
+		if(v->modulator_capacity < mod_count) {
 			SS_Modulator *tmp = (SS_Modulator *)realloc(v->modulators,
-			                                            max_mod_count * sizeof(SS_Modulator));
+			                                            mod_count * sizeof(SS_Modulator));
 			if(tmp) {
 				v->modulators = tmp;
-				v->modulator_capacity = max_mod_count;
+				v->modulator_capacity = mod_count;
 			}
 		}
-		if(v->modulators && v->modulator_capacity >= max_mod_count) {
+		if(v->modulators && v->modulator_capacity >= mod_count) {
 			for(size_t i = 0; i < mod_count; i++)
 				v->modulators[i] = ss_modulator_copy(&modulators[i]);
-			if(dms->is_active) {
-				for(size_t i = 0, count = dms->modulator_count; i < count; i++) {
-					signed long match = -1;
-					const SS_Modulator mod = ss_modulator_copy(&dms->modulators[i].modulator);
-					for(size_t ii = 0; ii < adjusted_mod_count; ii++) {
-						if(ss_modulator_is_identical(&v->modulators[ii], &mod)) {
-							match = (signed long)ii;
-							break;
-						}
-					}
-					if(match >= 0) {
-						v->modulators[match] = mod;
-					} else {
-						v->modulators[adjusted_mod_count++] = mod;
-					}
-				}
-			}
-			v->modulator_count = adjusted_mod_count;
+			v->modulator_count = mod_count;
 		}
 	}
 
@@ -208,6 +193,7 @@ SS_Voice *ss_voice_copy(const SS_Voice *src, double current_time, int sound_bank
 	/* Re-init envelopes */
 	memset(&v->volume_env, 0, sizeof(v->volume_env));
 	memset(&v->modulation_env, 0, sizeof(v->modulation_env));
+	memset(&v->mod_env2, 0, sizeof(v->mod_env2));
 	v->volume_env.sample_rate = src->volume_env.sample_rate;
 	v->volume_env.can_end_on_silent_sustain = src->volume_env.can_end_on_silent_sustain;
 
@@ -231,7 +217,9 @@ SS_Voice *ss_voice_copy(const SS_Voice *src, double current_time, int sound_bank
 
 	ss_volume_envelope_recalculate(v, &v->volume_env, v->modulated_generators,
 	                               v->target_key, false, 0.0, current_time);
-	ss_modulation_envelope_recalculate(&v->modulation_env, v->modulated_generators,
+	ss_modulation_envelope_recalculate(&v->modulation_env, &SS_MOD_ENV_GENERATORS, v->modulated_generators,
+	                                   v->midi_note, false, 0.0, current_time);
+	ss_modulation_envelope_recalculate(&v->mod_env2, &SS_MOD_ENV_2_GENERATORS, v->modulated_generators,
 	                                   v->midi_note, false, 0.0, current_time);
 	return v;
 }

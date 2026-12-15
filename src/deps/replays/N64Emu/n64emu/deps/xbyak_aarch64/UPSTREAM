@@ -1,0 +1,3 @@
+https://github.com/fujitsu/xbyak_aarch64
+77ea846b624dee4582f8050d9a235d9d2c07b403
+Local portability patch: select existing Win32 allocation/protection paths for MinGW as well as MSVC.

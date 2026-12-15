@@ -101,6 +101,28 @@ namespace la32Lib
 		return table;
 	}
 
+	// The hot path's copies of the ROMs, filled by the first chip constructed: a plain array has
+	// no initialization guard to test on every read. The exp ROM is kept with its three-bit
+	// interpolation already applied, 4096 mantissas for the 12 fraction bits of exp2Fixed().
+	static uint16_t g_logsinRom[512];
+	static uint16_t g_expMantissa[4096];
+
+	static void initFastTables()
+	{
+		static const bool done = []
+		{
+			for (uint32_t i = 0; i < 512; ++i)
+				g_logsinRom[i] = logsinTable()[i];
+			for (uint32_t i = 0; i < 4096; ++i)
+			{
+				const uint32_t m0 = expTable()[i >> 3];
+				g_expMantissa[i] = static_cast<uint16_t>(m0 + (((expTable()[(i >> 3) + 1] - m0) * (i & 7)) >> 3));
+			}
+			return true;
+		}();
+		(void)done;
+	}
+
 	uint32_t logsin(const uint32_t _index)
 	{
 		return logsinTable()[_index & 511];
@@ -115,14 +137,15 @@ namespace la32Lib
 LA32::LA32()
 {
 	// Pay for the lookup tables here rather than on the audio thread's first frame.
-	(void)expTable();
-	(void)logsinTable();
+	initFastTables();
 	reset();
 }
 
 void LA32::reset()
 {
 	m_voices = {};
+	for (size_t slot = 0; slot < m_voices.size(); ++slot)
+		m_rampStep[slot] = {rampStepSize(m_voices[slot].regs.ramp[0]), rampStepSize(m_voices[slot].regs.ramp[1])};
 	m_modulation = {};
 	m_config = {};
 	m_cycle = 0;
@@ -174,7 +197,9 @@ uint8_t LA32::readPcm(const uint32_t _address) const
 		return static_cast<uint8_t>((_address & 1) ? m_romOpenBus : m_romOpenBus >> 8);
 	if (m_pcmRom.empty())
 		return 0xff;
-	return m_pcmRom[(_address ^ m_romAddressXor) % m_pcmRom.size()];
+	const size_t size = m_pcmRom.size();
+	const uint32_t address = _address ^ m_romAddressXor;
+	return m_pcmRom[(size & (size - 1)) == 0 ? address & (size - 1) : address % size];
 }
 
 // Drives the INT line; m_irqPending (the latch guard) is kept by the callers.
@@ -236,7 +261,10 @@ void LA32::commitWord(const uint32_t _offset, const uint16_t _word)
 	const uint32_t reg = (_offset >> 6) & 7;
 	const uint32_t slot = (_offset >> 1) & 31;
 	if (reg < 5)
+	{
 		unpackVoiceRegister(m_voices[slot].regs, reg, _word);
+		m_rampStep[slot] = {rampStepSize(m_voices[slot].regs.ramp[0]), rampStepSize(m_voices[slot].regs.ramp[1])};
+	}
 	else if (reg == 5)
 		writeModulationWord(slot, _word);
 }
@@ -406,14 +434,7 @@ static uint32_t mul14x8u(const uint32_t _a, const uint32_t _b)
 // fraction resolved by the exp ROM with linear interpolation over its three low bits.
 static uint32_t exp2Fixed(const uint32_t _v)
 {
-	const uint32_t index = (_v >> 3) & 511;
-	const uint32_t integer = (_v >> 12) & 15;
-	const uint32_t low = _v & 7;
-
-	const uint32_t m0 = exp(index);
-	const uint32_t mantissa = m0 + (((exp(index + 1) - m0) * low) >> 3);
-
-	return (mantissa << integer) >> 9;
+	return (static_cast<uint32_t>(g_expMantissa[_v & 4095]) << ((_v >> 12) & 15)) >> 9;
 }
 
 // The active flags live in an eight-bit history that normally shifts once per slot, taking the
@@ -556,7 +577,7 @@ static uint32_t foldedLogsin(const uint32_t _index)
 	uint32_t quarter = _index & 0x1ff;
 	if (_index & 0x200)
 		quarter ^= 0x1ff;
-	return logsin(quarter);
+	return g_logsinRom[quarter];
 }
 
 // ---- PCM reads --------------------------------------------------------------------------------
@@ -683,33 +704,43 @@ static ResonanceWave resonanceWave(const uint32_t _ramp, const uint32_t _cutoffL
 	return w;
 }
 
-// Sums the two waves of a slot into its output. With ring set, the slot's output becomes the
-// product of that sum and the previous slot's output instead, so ring pairs are adjacent slots.
+// Sums the two waves of a slot and passes the sum through the ring stage.
 int32_t LA32::mixWaves(const uint32_t _w1, const uint32_t _w2, const bool _ring)
 {
 	// The linear values carry five fractional bits; the mixer takes them as 15-bit signed.
 	const int32_t a = signExtend(_w1 >> 5, 15);
 	const int32_t b = signExtend(_w2 >> 5, 15);
-	if (!_ring)
-	{
-		// The D-550 bus shows the resonant wave added at full width on top of the halved base
-		// wave: the resonant peak measured on the chip is twice the half sum at every resonance
-		// and decay setting (tools/d50/la32_diff.py, cases resmid/resdec/rescut/respw). A ring
-		// slot multiplies with exactly this output: the DAC-bus ring cases with resonance on the
-		// modulator are bit-exact with it and far off with the half sum.
-		m_prevOutput = (a >> 1) + b + (a & 1);
-		return m_prevOutput;
-	}
 
-	// Ring modulation: the previous slot's output times the sum at full width, which the 8-bit
-	// multiplier does in two parts, the sum's top 7 bits with its sign and then its low 7 bits.
-	const int32_t full = (a >> 1) + b + (a & 1);
-	int32_t high = (full >> 7) & 127;
-	if (full & 0x2000)
+	// The D-550 bus shows the resonant wave added at full width on top of the halved base
+	// wave: the resonant peak measured on the chip is twice the half sum at every resonance
+	// and decay setting (tools/d50/la32_diff.py, cases resmid/resdec/rescut/respw). A ring
+	// slot multiplies with exactly this output: the DAC-bus ring cases with resonance on the
+	// modulator are bit-exact with it and far off with the half sum.
+	return ringOutput((a >> 1) + b + (a & 1), _ring);
+}
+
+// The ring stage. Slots 2n and 2n+1 are a pair: the even slot's sum is held for the odd slot,
+// whose ring bit replaces its own output with the product of the two. The even slot's ring bit
+// drops its own output, so the pair plays the product alone: the MT-32 firmware sets it, with
+// the odd one, for the ring-only structures 10-13 and never on its own; the D-50 has no such
+// structure and never sets it. Interpolated PCM does not come through here, see computeVoicePcm.
+int32_t LA32::ringOutput(const int32_t _sum, const bool _ring)
+{
+	const bool odd = (m_cycle & 1) != 0;
+	const int32_t modulator = m_prevOutput;
+	m_prevOutput = _sum;
+
+	if (!_ring)
+		return _sum;
+	if (!odd)
+		return 0;
+
+	// The modulator times the sum at full width, which the 8-bit multiplier does in two parts,
+	// the sum's top 7 bits with its sign and then its low 7 bits.
+	int32_t high = (_sum >> 7) & 127;
+	if (_sum & 0x2000)
 		high |= 128;
-	const int32_t product = (mul14x8(m_prevOutput, high) >> 6) + (mul14x8(m_prevOutput, full & 127) >> 13);
-	m_prevOutput = full;	// what a following ring slot would see: not measured, two ring slots in a row do not occur
-	return product;
+	return (mul14x8(modulator, high) >> 6) + (mul14x8(modulator, _sum & 127) >> 13);
 }
 
 // PCM partial: one or two ROM reads per slot. With interpolate set the second read is the next
@@ -747,6 +778,14 @@ int32_t LA32::computeVoicePcm(Voice& _voice, const uint32_t (&_tv)[2], const uin
 
 	queuePcmEvent(muted1, muted2);
 
+	// Below 400h a gain leaves a level under 400h whatever the sample is, which is a linear value
+	// under 32 and too quiet for its sign: nothing of it survives the mixer or the interpolator.
+	if (gain1 < 0x400 && (interpolate || gain2 < 0x400))
+	{
+		m_prevOutput = 0;
+		return 0;
+	}
+
 	const uint32_t address2 = pcmAddress(ph, page2, mask);
 
 	// The sample gain add carries in like logMul: measured on the D-550 bus, where the
@@ -767,7 +806,13 @@ int32_t LA32::computeVoicePcm(Voice& _voice, const uint32_t (&_tv)[2], const uin
 	const uint32_t interp = (_phase >> 1) & 127;
 	const int32_t o1 = mul14x8(static_cast<int32_t>(w1) >> 6, interp ^ 127) >> 7;
 	const int32_t o2 = mul14x8(static_cast<int32_t>(w2) >> 6, interp) >> 7;
+
+	// The interpolation has used both multiplier passes of the slot, so there is none left for
+	// a ring product: an interpolated partial is never ring modulated itself. Its sample is
+	// still held as the modulator of the next slot, and the even slot's ring bit still drops it.
 	m_prevOutput = o1 + o2;
+	if (_voice.regs.ring && (m_cycle & 1) == 0)
+		return 0;
 	return m_prevOutput;
 }
 
@@ -810,6 +855,15 @@ int32_t LA32::computeVoiceSynth(const VoiceRegisters& _regs, const uint32_t (&_t
 	const uint32_t amplitude = logMul(_tv[1] & 0x3fff, modGain(ampWord));
 	const uint32_t ampCutoff = logMul(amplitude, cutoffClipped << 1);
 
+	// Every level below is a product with this one, so none exceeds it. Under 400h the linear
+	// values stay under 32 and wave 2 is too quiet for its sign: the mixer's sum is zero, and so
+	// are the ring product and what the next slot holds as its modulator.
+	if (ampCutoff < 0x400)
+	{
+		m_prevOutput = 0;
+		return 0;
+	}
+
 	// Two ramps run from the phase: the sawtooth position, and the inverted phase offset by the
 	// resonance so its segment boundary (bit 16) moves with the cutoff.
 	uint32_t sawPosition = (_phase >> 6) & 0xfff;
@@ -841,7 +895,7 @@ int32_t LA32::computeVoiceSynth(const VoiceRegisters& _regs, const uint32_t (&_t
 	uint32_t resonanceGainIndex = 0x1ff;
 	if ((cutoff & 0x1c00) == 0)
 		resonanceGainIndex = (cutoff >> 1) & 0x1ff;
-	const uint32_t resonanceGain = logsin(resonanceGainIndex);
+	const uint32_t resonanceGain = g_logsinRom[resonanceGainIndex];
 
 	const uint32_t segmentSineIndex = secondSegment ? resB.sineIndex : resA.sineIndex;
 	const bool resonanceNegative = !(baseNegative ^ ((segmentSineIndex & 0x400) == 0));
@@ -963,15 +1017,25 @@ static uint16_t smoothTowards(const uint32_t _state, const uint32_t _target)
 // the new level is at or past its target in the direction of travel, which is at once for a
 // ramp pointed away from it; the counter then snaps to the target and the event is reported
 // every frame until the firmware writes a rate of 0. An inactive partial holds its counters.
-RampStep LA32::stepRamp(const Ramp& _ramp, uint32_t& _counter, const bool _inactive, const uint32_t _inactiveLevel)
+// The step is 8 * 2^(rate/8) counter units, negated for a descending ramp; a held ramp keeps
+// the fraction of it only.
+uint32_t LA32::rampStepSize(const Ramp& _ramp)
 {
-	const uint32_t target = _ramp.target;
-	uint32_t step = exp2Fixed(static_cast<uint32_t>(_ramp.rate) << 9);
+	const uint32_t step = exp2Fixed(static_cast<uint32_t>(_ramp.rate) << 9);
+	if (_ramp.rate == 0)
+		return step & ~8u;
+	return _ramp.down ? negated(step, 26) : step;
+}
+
+RampStep LA32::stepRamp(const Ramp& _ramp, const uint32_t _step, uint32_t& _counter, const bool _inactive, const uint32_t _inactiveLevel)
+{
 	const bool hold = _ramp.rate == 0;
-	if (hold)
-		step &= ~8;
-	else if (_ramp.down)
-		step = negated(step, 26);
+	// A held ramp of an active partial has a step of zero and raises nothing: it stays as it is.
+	if (hold && !_inactive)
+		return {_counter >> 12, false};
+
+	const uint32_t target = _ramp.target;
+	const uint32_t step = _step;
 
 	const uint32_t sum = _counter + step;
 	const bool atTarget = ((sum >> 18) & 0xff) >= target;
@@ -1004,6 +1068,61 @@ RampStep LA32::stepRamp(const Ramp& _ramp, uint32_t& _counter, const bool _inact
 	return {level >> 12, reached};
 }
 
+// INT moves in three places: a slot presents a ramp that reached its target, a PCM partial
+// presents a one-shot read that ran out of its window, and an acknowledge timed into a later
+// cycle releases the line. Each is decided here for the slots ahead exactly as updateSlot() will
+// decide it - a slot comes round once in 32, so one step of look-ahead per slot is all it takes.
+uint32_t LA32::quietSlotsAhead(const uint32_t _max) const
+{
+	if (m_ackPending || m_pendingWriteCount)
+		return 0;
+	// A taken latch keeps every slot from presenting anything until the host acknowledges.
+	if (m_irqPending)
+		return _max;
+
+	uint8_t history = m_inactiveHistory;
+	for (uint32_t ahead = 0; ahead < _max; ++ahead)
+	{
+		const uint32_t cycle = (m_cycle + ahead) & 31;
+		const Voice& voice = m_voices[cycle];
+		const VoiceRegisters& regs = voice.regs;
+		history = nextInactiveHistory(history, cycle, m_config, regs.octave == 0xf);
+		// An inactive partial completes no ramp and holds its PCM position at the start.
+		if (history & 1)
+			continue;
+
+		for (uint32_t i = 0; i < 2; i++)
+		{
+			if (regs.ramp[i].rate == 0)
+				continue;
+			uint32_t counter = voice.state.rampCounter[i];
+			if (stepRamp(regs.ramp[i], m_rampStep[cycle][i], counter, false, 0).reached)
+				return ahead;
+		}
+
+		if (!regs.isPcm)
+			continue;
+		const VoiceRegisters::Pcm& pcm = regs.pcm;
+		const bool loop2 = pcm.interpolate ? pcm.wave[0].loop : pcm.wave[1].loop;
+		if (pcm.wave[0].loop && loop2)
+			continue;
+		const uint32_t phase = voice.state.phase + exp2Fixed((static_cast<uint32_t>(regs.octave) << 12) | regs.fraction);
+		uint32_t ph = (phase >> 8) & 0x3ffff;
+		bool ended = voice.state.pcmEnded[0];
+		if (advanceWindow(ph, pageMask(pcm.wave[0].sizeLog2), pcm.wave[0].loop, ended))
+			return ahead;
+		uint32_t mask = pageMask(pcm.wave[0].sizeLog2);
+		if (pcm.interpolate)
+			ph = (ph + 1) & 0x3ffff;
+		else
+			mask = pageMask(pcm.wave[1].sizeLog2);
+		ended = voice.state.pcmEnded[1];
+		if (advanceWindow(ph, mask, loop2, ended))
+			return ahead;
+	}
+	return _max;
+}
+
 void LA32::updateSlot()
 {
 	if (m_pendingWriteCount)
@@ -1031,7 +1150,16 @@ void LA32::updateSlot()
 		}
 	}
 
-	updateInactive();
+	// Scheduling mode 0, the only one the MT-32 family uses, is the plain case of
+	// nextInactiveHistory(): every 2^grouping slots the pitch register's flag is shifted in.
+	if (m_config.scheduleMode == 0)
+	{
+		const uint32_t grouping = m_config.grouping[(m_cycle >> 3) & 3];
+		if ((m_cycle & ((1u << grouping) - 1)) == 0)
+			m_inactiveHistory = static_cast<uint8_t>((m_inactiveHistory << 1) | (m_voices[m_cycle].regs.octave == 0xf ? 1 : 0));
+	}
+	else
+		updateInactive();
 
 	if (m_cycle == 0)
 	{
@@ -1044,12 +1172,28 @@ void LA32::updateSlot()
 	VoiceState& state = voice.state;
 	const bool inactive = (m_inactiveHistory & 1) != 0;
 
+	// An inactive partial with ramp B preset to level 0, as the MT-32 family leaves it, is silent
+	// whatever its registers say: its ramps hold level 0 and only count their fractions on, which
+	// puts both ramp levels under 16, far below the 400h a partial needs to reach the mixer. It
+	// raises no event either: a ramp does not complete while inactive, and the PCM position is
+	// held at the start of its window.
+	if (inactive && m_config.rampBPreset == 0)
+	{
+		for (uint32_t i = 0; i < 2; i++)
+			state.rampCounter[i] = (state.rampCounter[i] + m_rampStep[m_cycle][i]) & 0xffff;
+		state.phase = 0;
+		state.pcmEnded = {};
+		m_prevOutput = 0;
+		finishSlot();
+		return;
+	}
+
 	// The two ramps. An inactive partial holds ramp B at the configured preset level.
 	uint32_t tv_value[2];
 	for (uint32_t i = 0; i < 2; i++)
 	{
 		const uint32_t inactiveLevel = i == 1 ? static_cast<uint32_t>(m_config.rampBPreset) << 22 : 0;
-		const RampStep step = stepRamp(regs.ramp[i], state.rampCounter[i], inactive, inactiveLevel);
+		const RampStep step = stepRamp(regs.ramp[i], m_rampStep[m_cycle][i], state.rampCounter[i], inactive, inactiveLevel);
 		tv_value[i] = step.level;
 
 		// Level-sensitive: a ramp held at its target by a running rate presents its event again
@@ -1084,7 +1228,12 @@ void LA32::updateSlot()
 		: computeVoiceSynth(regs, tv_value, phase, sign_flip);
 
 	addToBus(value, regs.pan, regs.outputPair);
+	finishSlot();
+}
 
+// What every slot ends with: the group smoothers and the cycle counter.
+void LA32::finishSlot()
+{
 	// Slots 1-3 of a group step one smoother each, starting from the value latched for the
 	// group; slot 7 latches the next group's smoothed values for its eight partials.
 	const uint32_t slotInGroup = m_cycle & 7;

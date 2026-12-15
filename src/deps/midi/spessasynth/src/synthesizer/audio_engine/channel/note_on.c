@@ -30,6 +30,7 @@ extern void ss_volume_envelope_recalculate(SS_Voice *v,
                                            double release_start_time,
                                            double start_time);
 extern void ss_modulation_envelope_recalculate(SS_ModulationEnvelope *env,
+                                               const SS_ModulationEnvelopeGens *gens,
                                                const int16_t *mod_gens,
                                                int midi_note,
                                                bool is_in_release,
@@ -245,6 +246,9 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		drum_reverb_send = dp->reverb_gain;
 		drum_chorus_send = dp->chorus_gain;
 		drum_delay_send = dp->delay_gain;
+		/* Upstream arms the GS delay from the key's own variation send, so a
+		 * user drum setup that sends to delay works without CC#94 moving. */
+		if(ch->synth && drum_delay_send > 0) ch->synth->delay_active = true;
 		drum_gain = dp->gain;
 		const int drum_pan = dp->pan - 64;
 
@@ -290,13 +294,59 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		ss_channel_kill_note(ch, note, KILL_NOTE_RELEASE_TIME, time);
 	}
 
-	/* Get synthesis data for this (note, velocity) */
-	SS_SynthesisData *synth_data = NULL;
-	size_t sd_count = ss_preset_get_synthesis_data(ch->preset, sound_bank_note, real_vel, &synth_data);
-
 	SS_Processor *proc = ch->synth;
 
-	SS_DynamicModulatorSystem *dms = &ch->dms;
+	/* A user kit key sounds the preset its binding points at, at the bound key,
+	 * like upstream's UserDrumSet.getVoiceParameters.  A missing binding, or one
+	 * that points back at a user kit, falls back to the standard kit; a fallback
+	 * that is itself a user kit leaves the key silent.  The kit preset has no
+	 * zones, so nothing sounds unless the binding resolves. */
+	SS_BasicPreset *note_preset = ch->preset;
+	const int user_kit = ss_preset_user_drum_set(proc, note_preset);
+	if(user_kit >= 0) {
+		const SS_UserDrumKey *b = &proc->user_drum_sets[user_kit].keys[note];
+		SS_BasicPreset *src = ss_processor_resolve_preset(proc, ch->channel_number,
+		                                                  b->program, 0, b->source_drum_set, true);
+		if(!src || ss_preset_user_drum_set(proc, src) >= 0) {
+			src = ss_processor_resolve_preset(proc, ch->channel_number, 0, 0, 0, true);
+			if(ss_preset_user_drum_set(proc, src) >= 0) src = NULL;
+		}
+		note_preset = src;
+		if(src) sound_bank_note = b->source_note;
+	}
+
+	/* Get synthesis data for this (note, velocity).
+	 * Upstream resolves through its cached getVoicesForPreset, so a *user kit*
+	 * keeps playing the samples resolved at the key's first use (with whatever
+	 * binding was active then) until a program change commits the kit and
+	 * purges that cache -- DT1 user drum writes alone do not retune audible
+	 * notes.  Mirror it: store the resolved array per (kit, key, velocity);
+	 * silent resolutions cache a non-NULL zero-count sentinel so they too
+	 * persist across binding changes. */
+	SS_SynthesisData *synth_data = NULL;
+	size_t sd_count = 0;
+	bool sd_cached = false;
+	if(user_kit >= 0 && note >= 0 && note < 128) {
+		SS_SynthesisData **slot = &proc->user_drum_voice_cache[user_kit][note][real_vel];
+		if(*slot) {
+			synth_data = *slot;
+			sd_count = proc->user_drum_voice_cache_count[user_kit][note][real_vel];
+			sd_cached = true;
+		} else {
+			if(note_preset)
+				sd_count = ss_preset_get_synthesis_data(note_preset, sound_bank_note, real_vel, &synth_data);
+			if(!synth_data) synth_data = (SS_SynthesisData *)calloc(1, sizeof(SS_SynthesisData));
+			if(synth_data && sd_count <= UINT16_MAX) {
+				*slot = synth_data;
+				proc->user_drum_voice_cache_count[user_kit][note][real_vel] = (uint16_t)sd_count;
+				sd_cached = true;
+			}
+			/* Otherwise (absurd zone count, or allocation failure): stay
+			 * uncached and free the fresh array at the end like before. */
+		}
+	} else if(note_preset) {
+		sd_count = ss_preset_get_synthesis_data(note_preset, sound_bank_note, real_vel, &synth_data);
+	}
 
 	/* Voices appended below belong to this note-on; the cap enforcement
 	 * must never steal them back. */
@@ -341,8 +391,10 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 			audio.end = (end_frame > 0) ? (size_t)end_frame : 0;
 		}
 		audio.looping_mode = (SS_SampleLoopingMode)generators[SS_GEN_SAMPLE_MODES];
+		audio.turn = SS_ALTERNATING_OFF;
 		audio.is_looping = (audio.looping_mode == SS_LOOP_LOOP ||
-		                    audio.looping_mode == SS_LOOP_LOOP_RELEASE);
+		                    audio.looping_mode == SS_LOOP_LOOP_RELEASE ||
+		                    audio.looping_mode == SS_LOOP_ALTERNATING);
 		/* audio.has_looped = false; */
 
 		/* Playback step */
@@ -354,10 +406,10 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		if(generators[SS_GEN_VELOCITY] > -1)
 			voice_vel = generators[SS_GEN_VELOCITY];
 
-		SS_Voice *voice = ss_voice_create(proc, sr, ch->preset, &audio, note, voice_vel,
+		SS_Voice *voice = ss_voice_create(proc, sr, note_preset, &audio, note, voice_vel,
 		                                  time, target_key, sound_bank_note,
 		                                  generators,
-		                                  sd->modulators, sd->mod_count, dms);
+		                                  sd->modulators, sd->mod_count);
 		if(!voice) continue;
 
 		/* Apply drum / random-pan parameters */
@@ -365,7 +417,8 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		voice->reverb_send = drum_reverb_send;
 		voice->chorus_send = drum_chorus_send;
 		voice->delay_send = drum_delay_send;
-		voice->gain *= drum_gain;
+		/* Upstream voiceGain = (level / 120)^2; drum_gain stores level / 120. */
+		voice->gain *= drum_gain * drum_gain;
 		voice->override_pan_active = pan_override_active;
 		if(pan_override_active) {
 			voice->override_pan = pan_override;
@@ -400,16 +453,38 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		ch->midi_controllers[SS_MIDCON_BRIGHTNESS] = backup_brightness;
 		ch->midi_controllers[SS_MIDCON_FILTER_RESONANCE] = backup_filter_resonance;
 
-		/* Initialize panning now that modulators have calculated it. */
-		voice->current_pan = (float)voice->modulated_generators[SS_GEN_PAN];
+		/* Initialize panning now that modulators have calculated it. The
+		 * override wins when set, else the modulated pan generator, clamped
+		 * to -500..500 (upstream: panOverride || modulatedGenerators[pan]). */
+		double init_pan = (pan_override != 0.0)
+		                      ? pan_override
+		                      : (double)voice->modulated_generators[SS_GEN_PAN];
+		if(init_pan < -500.0) init_pan = -500.0;
+		if(init_pan > 500.0) init_pan = 500.0;
+		voice->current_pan = init_pan;
+
+		/* Delayed voice start (SFe 4.0 §7.1.1 #87): everything below runs from
+		 * the delayed start time; -32768 (the default) is zero time. The value
+		 * is read once here at the note on (its modulators are then frozen). */
+		voice->start_time += ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_DELAY_VOICE]);
+		const double voice_start = voice->start_time;
 
 		/* Recalculate the envelopes */
-		ss_volume_envelope_recalculate(voice, &voice->volume_env, voice->modulated_generators, voice->target_key, voice->is_in_release, voice->release_start_time, time);
-		ss_modulation_envelope_recalculate(&voice->modulation_env, voice->modulated_generators, voice->target_key, voice->is_in_release, voice->release_start_time, time);
+		ss_volume_envelope_recalculate(voice, &voice->volume_env, voice->modulated_generators, voice->target_key, voice->is_in_release, voice->release_start_time, voice_start);
+		ss_modulation_envelope_recalculate(&voice->modulation_env, &SS_MOD_ENV_GENERATORS, voice->modulated_generators, voice->target_key, voice->is_in_release, voice->release_start_time, voice_start);
+		ss_modulation_envelope_recalculate(&voice->mod_env2, &SS_MOD_ENV_2_GENERATORS, voice->modulated_generators, voice->target_key, voice->is_in_release, voice->release_start_time, voice_start);
 
 		/* Calculate LFO start times */
-		voice->vib_lfo_start_time = time + ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_DELAY_VIB_LFO]);
-		voice->mod_lfo_start_time = time + ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_DELAY_MOD_LFO]);
+		voice->vib_lfo_start_time = voice_start + ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_DELAY_VIB_LFO]);
+		voice->mod_lfo_start_time = voice_start + ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_DELAY_MOD_LFO]);
+
+		/* LFO fade-in and start phase (SFe). -32768 fade is zero time. */
+		voice->vib_lfo_fade = ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_FADE_VIB_LFO]);
+		voice->mod_lfo_fade = ss_timecents_to_seconds(voice->modulated_generators[SS_GEN_FADE_MOD_LFO]);
+		voice->vib_lfo_phase += (voice->modulated_generators[SS_GEN_VIB_LFO_START_PHASE] % 360) / 360.0;
+		if(voice->vib_lfo_phase >= 1.0) voice->vib_lfo_phase -= 1.0;
+		voice->mod_lfo_phase += (voice->modulated_generators[SS_GEN_MOD_LFO_START_PHASE] % 360) / 360.0;
+		if(voice->mod_lfo_phase >= 1.0) voice->mod_lfo_phase -= 1.0;
 
 		/* Modulate sample offsets (these are not real time) */
 		const signed long cursorStartOffset =
@@ -451,11 +526,24 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		/* Don't disable on release mode. Testcase:
 		 * https://github.com/spessasus/SpessaSynth/issues/174
 		 */
-		(voice->sample.looping_mode == SS_LOOP_LOOP || voice->sample.looping_mode == SS_LOOP_LOOP_RELEASE)) {
+		(voice->sample.looping_mode == SS_LOOP_LOOP || voice->sample.looping_mode == SS_LOOP_LOOP_RELEASE ||
+		 voice->sample.looping_mode == SS_LOOP_ALTERNATING)) {
 			voice->sample.looping_mode = SS_LOOP_NONE;
 		}
+		/* An alternating loop plays as a forward loop through the turn and back,
+		 * without repeating the turn points. One point long, it is the same as a
+		 * forward loop. The doubled loop_end is virtual: indices past the turn
+		 * read their reflection (see wavetable_oscillator.c). */
+		voice->sample.turn = SS_ALTERNATING_OFF;
+		if(voice->sample.looping_mode == SS_LOOP_ALTERNATING &&
+		   voice->sample.loop_end > voice->sample.loop_start + 1) {
+			const size_t loop_len = voice->sample.loop_end - voice->sample.loop_start;
+			voice->sample.turn = (int)(voice->sample.loop_end - 1);
+			voice->sample.loop_end = voice->sample.loop_start + (loop_len - 1) * 2;
+		}
 		voice->sample.is_looping = (voice->sample.looping_mode == SS_LOOP_LOOP ||
-		                            voice->sample.looping_mode == SS_LOOP_LOOP_RELEASE);
+		                            voice->sample.looping_mode == SS_LOOP_LOOP_RELEASE ||
+		                            voice->sample.looping_mode == SS_LOOP_ALTERNATING);
 		voice->sample.has_looped = false;
 
 		voice->note_id = note_id;
@@ -465,16 +553,18 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		voice->portamento_from_key = porta_from_key;
 
 		/* Handle exclusive class: cut other voices in same class.
-		 * Only kill voices that have already been rendered in a prior
-		 * quantum — otherwise a stereo pair triggered by the same note-on
-		 * (e.g. hard-panned L/R drum samples sharing one exclusive class)
-		 * would release itself. */
+		 * Upstream applies this before the note's own voices exist, so the
+		 * own_voices_start boundary keeps a stereo pair (e.g. hard-panned
+		 * L/R drum samples sharing one class) from cutting itself. A same-
+		 * class voice whose start_time is still in the future (delayVoice)
+		 * never sounds upstream: retire it instead of releasing it. */
 		if(voice->exclusive_class > 0) {
-			for(size_t vi = 0; vi < ch->voice_count; vi++) {
+			for(size_t vi = 0; vi < own_voices_start; vi++) {
 				SS_Voice *ov = ch->voices[vi];
-				if(ov->is_active && ov->has_rendered &&
+				if(ov->is_active &&
 				   ov->exclusive_class == voice->exclusive_class) {
-					ss_voice_exclusive_release(ov, time);
+					if(ov->start_time > time) ov->is_active = false;
+					else ss_voice_exclusive_release(ov, time);
 				}
 			}
 		}
@@ -486,6 +576,6 @@ void ss_channel_note_on_ex(SS_MIDIChannel *ch, int note, int vel, double time, b
 		if(proc) proc->voice_count++;
 	}
 
-	ss_synthesis_data_free_array(synth_data, sd_count);
+	if(!sd_cached) ss_synthesis_data_free_array(synth_data, sd_count);
 	ss_channel_remove_finished_voices(ch);
 }

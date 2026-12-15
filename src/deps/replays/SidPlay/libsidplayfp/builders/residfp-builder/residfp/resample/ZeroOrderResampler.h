@@ -45,7 +45,7 @@ private:
     /// Number of cycles per sample
     const int cyclesPerSample;
 
-    int sampleOffset;
+    int sampleOffset = 0;
 
     /// Calculated sample
     SampleI32 outputValue;
@@ -61,7 +61,7 @@ public:
     {
         bool ready = false;
 
-        if (sampleOffset < 1024)
+        if (unlikely(sampleOffset < 1024))
         {
             outputValue.left = cachedSample.left + (sampleOffset * (sample.left - cachedSample.left) >> 10);
             outputValue.right = cachedSample.right + (sampleOffset * (sample.right - cachedSample.right) >> 10);
@@ -82,6 +82,7 @@ public:
     {
         sampleOffset = 0;
         cachedSample = { 0 };
+        outputValue = { 0 };
     }
 };
 

@@ -145,6 +145,29 @@ namespace
 		expect(limited, {M_CONTROLCHANGE, MC_EXPRESSION, 7, 0xf0, 0x01, 0x02, 0xf7});
 	}
 
+	void testSysexPauseThreshold()
+	{
+		for (const size_t length : {50, 51, 60, 99, 100, 101})
+		{
+			size_t bytes = 0;
+			MidiRateLimiter limiter([&](uint8_t) { ++bytes; });
+			limiter.setSamplerate(1000);
+			limiter.setRateLimit(1000);
+			limiter.setSysexPause(0.021f);
+			limiter.setSysexPauseLengthThreshold(100);
+			SMidiEvent event(MidiEventSource::Host);
+			event.sysex.resize(length);
+			event.sysex.front() = 0xf0;
+			event.sysex.back() = 0xf7;
+			limiter.write(std::move(event));
+			limiter.write(sysex({0xf0, 1, 0xf7}));
+			for (size_t i = 0; i <= length; ++i)
+				limiter.processSample();
+			if (bytes != length + (length <= 100 ? 1 : 0))
+				std::abort();
+		}
+	}
+
 	void testSysexPauseExpiresWhileIdle()
 	{
 		std::vector<uint8_t> bytes;
@@ -179,6 +202,79 @@ namespace
 		limiter.processSample();
 
 		expect(bytes, {0xf0, 0x01, 0xf7});
+	}
+
+	void testSysexReadyCallback()
+	{
+		std::vector<uint8_t> bytes;
+		bool ready = false;
+		MidiRateLimiter limiter([&](const uint8_t _byte) { bytes.push_back(_byte); });
+		limiter.setSamplerate(1000.0f);
+		limiter.setRateLimit(1000.0f);
+		limiter.setSysexReadyCallback([&] { return ready; });
+
+		limiter.write(sysex({0xf0, 0x01, 0xf7}));
+		limiter.write(midi(0, M_CONTROLCHANGE, MC_EXPRESSION, 7));
+		for (int i = 0; i < 10; ++i)
+			limiter.processSample();
+		expect(bytes, {M_CONTROLCHANGE, MC_EXPRESSION, 7});
+
+		ready = true;
+		for (int i = 0; i < 10; ++i)
+			limiter.processSample();
+		expect(bytes, {M_CONTROLCHANGE, MC_EXPRESSION, 7, 0xf0, 0x01, 0xf7});
+
+		// ...also when event order is preserved and the SysEx waits in the realtime queue
+		std::vector<uint8_t> ordered;
+		ready = false;
+		MidiRateLimiter orderedLimiter([&](const uint8_t _byte) { ordered.push_back(_byte); });
+		orderedLimiter.setPreserveEventOrder(true);
+		orderedLimiter.setSamplerate(1000.0f);
+		orderedLimiter.setRateLimit(1000.0f);
+		orderedLimiter.setSysexReadyCallback([&] { return ready; });
+		orderedLimiter.write(sysex({0xf0, 0x02, 0xf7}));
+		for (int i = 0; i < 10; ++i)
+			orderedLimiter.processSample();
+		expect(ordered, {});
+		ready = true;
+		for (int i = 0; i < 10; ++i)
+			orderedLimiter.processSample();
+		expect(ordered, {0xf0, 0x02, 0xf7});
+	}
+
+	void testSysexEventReadyCallback()
+	{
+		// Asked per message: a held SysEx does not hold back one the device is ready for
+		std::vector<uint8_t> bytes;
+		bool ready = false;
+		MidiRateLimiter limiter([&](const uint8_t _byte) { bytes.push_back(_byte); });
+		limiter.setSamplerate(1000.0f);
+		limiter.setRateLimit(1000.0f);
+		limiter.setSysexReadyCallback([&](const SMidiEvent& _e) { return ready || _e.sysex[1] != 0x01; });
+
+		limiter.write(sysex({0xf0, 0x01, 0xf7}));
+		for (int i = 0; i < 10; ++i)
+			limiter.processSample();
+		expect(bytes, {});
+
+		limiter.write(sysex({0xf0, 0x02, 0xf7}));
+		for (int i = 0; i < 10; ++i)
+			limiter.processSample();
+		expect(bytes, {});		// queued behind the held one, in order
+
+		ready = true;
+		for (int i = 0; i < 10; ++i)
+			limiter.processSample();
+		expect(bytes, {0xf0, 0x01, 0xf7, 0xf0, 0x02, 0xf7});
+
+		// once ready it is asked again for every message
+		bytes.clear();
+		ready = false;
+		limiter.write(sysex({0xf0, 0x02, 0xf7}));
+		limiter.write(sysex({0xf0, 0x01, 0xf7}));
+		for (int i = 0; i < 10; ++i)
+			limiter.processSample();
+		expect(bytes, {0xf0, 0x02, 0xf7});
 	}
 
 	void testFileSysexCancellation()
@@ -244,6 +340,108 @@ namespace
 
 } // namespace
 
+	// idle(_matches) looks at matching messages only: a stream of others behind or ahead of one does not keep it
+	// false, and it is false until the matching one has gone out completely
+	void testIdleForMatchingMessages()
+	{
+		std::vector<uint8_t> bytes;
+		MidiRateLimiter limiter([&](const uint8_t _byte) { bytes.push_back(_byte); });
+		limiter.setSamplerate(44100.0f);
+		limiter.setDefaultRateLimit();
+
+		const auto isProgramChange = [](const SMidiEvent& _e) { return _e.sysex.empty() && (_e.a & 0xf0) == M_PROGRAMCHANGE; };
+
+		for (int i = 0; i < 20; ++i)
+			limiter.write(midi(0, M_TIMINGCLOCK));
+		if (!limiter.idle(isProgramChange) || limiter.idle())
+			std::abort();
+
+		limiter.write(midi(0, M_PROGRAMCHANGE, 5));
+		limiter.write(midi(0, M_TIMINGCLOCK));
+		if (limiter.idle(isProgramChange))
+			std::abort();
+
+		// until the program change has gone out: the clocks ahead of it, then its two bytes
+		size_t samples = 0;
+		while (!limiter.idle(isProgramChange) && samples < 44100)
+		{
+			limiter.processSample();
+			++samples;
+		}
+		if (samples >= 44100 || bytes.size() < 22)
+			std::abort();
+		expect(std::vector<uint8_t>(bytes.begin() + 20, bytes.begin() + 22), {M_PROGRAMCHANGE, 5});
+
+		for (int i = 0; i < 20; ++i)
+			limiter.write(midi(0, M_TIMINGCLOCK));
+		if (!limiter.idle(isProgramChange) || limiter.idle())
+			std::abort();
+	}
+
+	// A parameter stream: F0 <parameter> <value> F7. Parameter 7F is a dump that writes every parameter
+	bool sameParameter(const SMidiEvent& _queued, const uint8_t _parameter)
+	{
+		return _queued.sysex.size() == 4 && _queued.sysex[1] == _parameter;
+	}
+
+	bool writesParameter(const SMidiEvent& _queued, const uint8_t _parameter)
+	{
+		return sameParameter(_queued, _parameter) || (_queued.sysex.size() > 1 && _queued.sysex[1] == 0x7f);
+	}
+
+	bool writeParameter(MidiRateLimiter& _limiter, const uint8_t _parameter, const uint8_t _value)
+	{
+		return _limiter.writeSuperseding(sysex({0xf0, _parameter, _value, 0xf7}),
+			[_parameter](const SMidiEvent& _e) { return sameParameter(_e, _parameter); },
+			[_parameter](const SMidiEvent& _e) { return writesParameter(_e, _parameter); });
+	}
+
+	void testSupersedingStreamsTakeTurns()
+	{
+		std::vector<uint8_t> bytes;
+		MidiRateLimiter limiter([&](const uint8_t _byte) { bytes.push_back(_byte); });
+		limiter.setSamplerate(1000.0f);
+		limiter.setRateLimit(1000.0f);	// one byte per processSample()
+
+		writeParameter(limiter, 0x0a, 1);
+		limiter.processSample();	// on the wire now, a newer value leaves it alone
+
+		// Two streams, faster than the wire, always A first: each newer value keeps its stream's place, so B is not
+		// pushed back behind A for good
+		if (writeParameter(limiter, 0x0a, 2) || writeParameter(limiter, 0x0b, 1))
+			std::abort();
+		if (!writeParameter(limiter, 0x0a, 3) || !writeParameter(limiter, 0x0b, 2) || !writeParameter(limiter, 0x0a, 4))
+			std::abort();
+
+		for (int i = 0; i < 20; ++i)
+			limiter.processSample();
+
+		expect(bytes, {0xf0, 0x0a, 1, 0xf7, 0xf0, 0x0a, 4, 0xf7, 0xf0, 0x0b, 2, 0xf7});
+	}
+
+	void testSupersedingDoesNotOvertakeConflict()
+	{
+		std::vector<uint8_t> bytes;
+		MidiRateLimiter limiter([&](const uint8_t _byte) { bytes.push_back(_byte); });
+		limiter.setSamplerate(1000.0f);
+		limiter.setRateLimit(1000.0f);
+
+		writeParameter(limiter, 0x0b, 9);
+		limiter.processSample();	// keeps the rest queued
+
+		writeParameter(limiter, 0x0a, 1);
+		limiter.write(sysex({0xf0, 0x7f, 5, 0xf7}));	// a dump that writes parameter A as well
+
+		// Put where the old value was, the new one would go before the dump and be overwritten by it
+		if (writeParameter(limiter, 0x0a, 2))
+			std::abort();
+
+		for (int i = 0; i < 20; ++i)
+			limiter.processSample();
+
+		expect(bytes, {0xf0, 0x0b, 9, 0xf7, 0xf0, 0x7f, 5, 0xf7, 0xf0, 0x0a, 2, 0xf7});
+	}
+
 int main()
 {
 	baseLib::disableErrorDialogs();
@@ -256,6 +454,12 @@ int main()
 	testSecondDiscontinuityStillSilences();
 	testRealtimeOvertakesSysex();
 	testSysexPauseExpiresWhileIdle();
+	testSysexPauseThreshold();
 	testSysexFilter();
+	testSysexReadyCallback();
+	testSysexEventReadyCallback();
+	testIdleForMatchingMessages();
+	testSupersedingStreamsTakeTurns();
+	testSupersedingDoesNotOvertakeConflict();
 	return 0;
 }

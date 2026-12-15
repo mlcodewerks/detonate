@@ -35,8 +35,6 @@ namespace
 		bool setState(const std::vector<uint8_t>&, synthLib::StateType) override { m_rate = 48000; return true; }
 		uint32_t getChannelCountIn() override { return 2; }
 		uint32_t getChannelCountOut() override { return 2; }
-		bool setDspClockPercent(uint32_t) override { return false; }
-		uint32_t getDspClockPercent() const override { return 100; }
 		uint64_t getDspClockHz() const override { return 8000000; }
 		uint32_t getInternalLatencyInputToOutput() const override { return 32; }
 	protected:
@@ -119,6 +117,14 @@ namespace
 			resampler.process(ins, outs, {}, midiOut, 256, render);
 		const auto expectedOffset = static_cast<uint32_t>(std::floor(std::floor(17 * oldRate / _host) * newRate / oldRate));
 		require(received == 201 && lastOffset == expectedOffset, "pending MIDI offset did not follow the new rate");
+
+		resampler.setDeviceSamplerate(oldRate);
+		resampler.process(ins, outs, midi, midiOut, 0, render);
+		resampler.clearMidi();
+		resampler.setDeviceSamplerate(newRate);
+		for (int i = 0; i < 8; ++i)
+			resampler.process(ins, outs, {}, midiOut, 256, render);
+		require(received == 201, "cleared MIDI survived a state restore or cached rate switch");
 
 		// setHostSamplerate() does not rescale queued events, unlike setDeviceSamplerate(). So an
 		// event staged while the rates differed keeps its device-scaled offset once the host rate

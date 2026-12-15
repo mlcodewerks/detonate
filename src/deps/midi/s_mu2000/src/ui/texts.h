@@ -9,15 +9,16 @@
 // then lang= in editor.ini, then the locale (Japanese iff LC_ALL /
 // LC_MESSAGES / LANG / LANGUAGE says ja, English otherwise).
 //
-// One language per file: texts_ja.h, texts_en.h, ... Each file defines one
-// function returning ui_texts with one designated .field per member, in
-// struct order. To add a string, add the member here and one .field line
-// per language file; to add a language, copy texts_en.h to texts_<code>.h,
-// register the code in ui/lang.h and dispatch it in texts() below.
+// The texts themselves are in locale/<code>/*.json (one folder per language);
+// tools/locale_tool.py generates one table per language from them
+// (texts_<code>.h, each a function returning ui_texts with one designated
+// .field per member, in struct order). To add a string, add the member here,
+// its line in locale/en and locale/ja, and run `python tools/locale_tool.py gen`.
+// To add a language, see locale/README.md: no source file is edited.
 //
-// tools/check_texts.py checks all of this: every language file must define
-// exactly the struct's field set (missing/extra fail), and every *_fmt
-// must carry the same printf sequences in every language.
+// tools/check_texts.py checks all of this: every table must define exactly
+// the struct's field set, every *_fmt must carry the same printf sequences in
+// every language, and the generated files must be what locale/ produces.
 //
 // Header-only on purpose: no build file on any platform needs a new source.
 
@@ -27,6 +28,13 @@
 #pragma once
 
 #include "ui/lang.h"
+#include "ui/locale_file.h"
+
+#include <cstdio>
+#include <deque>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace ui {
 
@@ -36,7 +44,6 @@ struct ui_texts {
 	const char *tab_editor;
 	const char *tab_effects;
 	// Front page hint (panel.cpp)
-	const char *hint_front;
 	// Editor page (editor.cpp)
 	const char *editor_hint;         // may contain \n
 	const char *editor_xg_reset;
@@ -78,18 +85,30 @@ struct ui_texts {
 	const char *menu_audio_title;
 	const char *menu_audio_default;
 	const char *menu_no_audio;
+	// iOS-only menu rows (Bluetooth/network setup, ROM import). Localized like
+	// every other row even though no desktop front end offers them, so their text
+	// is in locale/<code>/menus.json like the rest - the comment here becomes the
+	// note a translator reads.
+	const char *menu_bt_title;
+	const char *menu_bt_connect;
+	const char *menu_bt_advertise;
+	const char *menu_net_midi;
+	const char *menu_roms_title;
+	const char *menu_roms_install;
 	const char *audio_switch_failed_fmt; // %s: device and backend error
 	const char *menu_out_mu;
 	const char *menu_thru_a;
 	const char *menu_thru_b;
 	const char *menu_open_list;
 	const char *menu_open_editor;
+	const char *menu_plug_a_to_e;
 	const char *menu_native_fx;
 	const char *menu_native_engine;
 	const char *menu_factory;
 	const char *menu_restart;
 	const char *menu_card_new;
 	const char *menu_card_open;
+	const char *menu_card_folder;
 	const char *menu_card_eject;
 	const char *menu_card_eject_fmt;  // %s: the file in the slot
 	const char *menu_play_file;
@@ -129,6 +148,8 @@ struct ui_texts {
 	// serves every backend; the identical console twins in app.h share
 	// these fields rather than duplicating them.
 	const char *dlg_card_open;
+	const char *dlg_card_folder;
+	const char *dlg_card_folder_skipped;
 	const char *dlg_card_save;
 	const char *dlg_midi_open;
 	const char *dlg_sysex_desc;
@@ -149,6 +170,7 @@ struct ui_texts {
 	const char *dlg_roms_pick;
 	const char *dlg_roms_quit;
 	const char *dlg_roms_ok_cancel;
+	const char *dlg_roms_installed;
 	const char *dlg_cancel;
 	// .syx file notes, shown in the master editor (produced by the
 	// pc_window backends and master_editor.cpp).
@@ -156,6 +178,10 @@ struct ui_texts {
 	const char *note_export_fail;
 	const char *note_imported;
 	const char *note_import_fail;
+	// iOS only: a picked file cannot be kept where it is (the grant dies with
+	// the process), so a copy lands in the app's own Documents folder, which
+	// Files shows as "On My iPhone > S-MU2000". %s is the folder name
+	const char *note_kept_fmt;
 	const char *note_sysex_busy_fmt; // %zu
 	const char *note_sysex_idle;
 	// XG editor shared (xg_ui.cpp): part parameter groups, the voice
@@ -247,6 +273,7 @@ struct ui_texts {
 	const char *ps_tab_all;
 	const char *ps_tab_drum;
 	const char *ps_out_label;
+	const char *ps_out_label_ctrl;
 	const char *ps_out_panel;
 	const char *ps_out_hint;
 	const char *ps_out_sent_fmt;
@@ -285,11 +312,152 @@ struct ui_texts {
 	const char *ps_about_route;      // may contain \n
 	const char *ps_tab_matrix;
 	const char *ps_hint_bar;
+	const char *ps_board_note;
+	const char *sb_use_board_fmt;
+	const char *sb_use_board_tip;
+	const char *sb_back;
+	const char *sb_back_tip;
+	const char *sb_user_no_programs;
+	const char *sb_note;
+	const char *sb_wave;
+	const char *sb_user_empty;
+	const char *sb_env;
+	const char *sb_user_note;
+	const char *sb_tab;
+	const char *fce_set_tip;
+	const char *fce_wave;
+	const char *fce_w_square;
+	const char *fce_w_triangle;
+	const char *fce_w_noise;
+	const char *fce_w_metal;
+	const char *fce_wave_tip;
+	const char *fce_duty_len;
+	const char *fce_duty_len_tip;
+	const char *fce_duty_tip;
+	const char *fce_duty_frames;
+	const char *fce_frames_tip;
+	const char *fce_volume;
+	const char *fce_tri_note;
+	const char *fce_decay;
+	const char *fce_decay_fmt;
+	const char *fce_decay_off;
+	const char *fce_decay_tip;
+	const char *fce_floor;
+	const char *fce_floor_off;
+	const char *fce_floor_tip;
+	const char *fce_release;
+	const char *fce_release_fmt;
+	const char *fce_release_tip;
+	const char *fce_pitch;
+	const char *fce_arp_len;
+	const char *fce_arp_len_tip;
+	const char *fce_arp_tip;
+	const char *fce_arp_frames;
+	const char *fce_sweep;
+	const char *fce_sweep_fmt;
+	const char *fce_sweep_tip;
+	const char *fce_sweep_frames;
+	const char *fce_frames_fmt;
+	const char *fce_sweep_frames_tip;
+	const char *fce_vib;
+	const char *fce_vib_fmt;
+	const char *fce_off;
+	const char *fce_vib_tip;
+	const char *fce_vib_delay;
+	const char *fce_vib_delay_tip;
+	const char *fce_note;
+	const char *fce_cc_fmt;
+	const char *fce_cc_tip;
+	const char *fce_cc_drop;
+	const char *fce_cc_drop_tip;
+	const char *fce_cc_assign;
+	const char *fce_cc_assign_tip;
+	const char *fce_cc_duty_fmt;
+	const char *fce_cc_arp_fmt;
+	const char *fce_cc_defaults;
+	const char *fce_cc_assign_note;
+	const char *fme_default_set;
+	const char *fme_set_tip;
+	const char *fme_new_set;
+	const char *fme_name_taken;
+	const char *fme_program_fmt;
+	const char *fme_reset_voice;
+	const char *fme_reset_tip;
+	const char *fme_copy;
+	const char *fme_paste;
+	const char *fme_alg;
+	const char *fme_alg_tip;
+	const char *fme_feedback;
+	const char *fme_feedback_tip;
+	const char *fme_drop;
+	const char *fme_drop_tip;
+	const char *fme_noise;
+	const char *fme_noise_tip;
+	const char *fme_op_carrier;
+	const char *fme_op_mod;
+	const char *fme_ratio;
+	const char *fme_ratio_tip;
+	const char *fme_level;
+	const char *fme_level_car_tip;
+	const char *fme_level_mod_tip;
+	const char *fme_attack;
+	const char *fme_decay;
+	const char *fme_decay_tip;
+	const char *fme_sustain;
+	const char *fme_release;
+	const char *fme_save_fail;
+	const char *fme_drum_note;
+	// Harmonic board voice editor (harm_voice_editor.h)
+	const char *hme_set_tip;
+	const char *hme_frame_0;
+	const char *hme_frame_1;
+	const char *hme_frame_2;
+	const char *hme_frame_3;
+	const char *hme_frame_tip;
+	const char *hme_shape_saw;
+	const char *hme_shape_square;
+	const char *hme_shape_tri;
+	const char *hme_shape_organ;
+	const char *hme_shape_clear;
+	const char *hme_to_all;
+	const char *hme_to_all_tip;
+	const char *hme_bars_tip_fmt;
+	const char *hme_t_peak;
+	const char *hme_t_peak_tip;
+	const char *hme_t_sustain;
+	const char *hme_t_sustain_tip;
+	const char *hme_release_tip;
+	const char *hme_bright;
+	const char *hme_bright_tip;
+	const char *hme_inharm;
+	const char *hme_inharm_tip;
+	const char *hme_odd_even;
+	const char *hme_odd_even_tip;
+	const char *hme_morph;
+	const char *hme_morph_none;
+	const char *hme_morph_tip;
+	const char *hme_noise;
+	const char *hme_noise_tip;
+	const char *hme_noise_center;
+	const char *hme_noise_center_tip;
+	const char *hme_noise_width;
+	const char *hme_noise_decay;
+	const char *hme_noise_decay_tip;
+	const char *hme_listen;
+	const char *hme_listen_tip;
+	const char *hme_listen_load;
+	const char *hme_listen_fail;
+	const char *hme_listen_done_fmt;
+	const char *hme_listen_held;
+	const char *hme_listen_dying;
+	const char *hme_drum_note;
 	// Insertion editor (fx_editor.cpp); kind/part covered by fx_kind/fx_part.
 	const char *fxe_slider_tip_fmt;  // %s %s + how to turn
 	const char *fxe_noeffect;
 	const char *fxe_thru;
 	const char *fxe_no_table;
+	const char *fxe_link_ad;
+	const char *fxe_link_ad_tip_fmt;  // %d %d: the partner INS number, twice
 	// Master editor (master_editor.cpp).
 	const char *me_sys;
 	const char *me_tune_note;        // may contain \n
@@ -318,12 +486,17 @@ struct ui_texts {
 	const char *me_reading_defaults;
 	const char *me_sysex_title;
 	const char *me_board_title;
+	const char *me_board_open;
+	const char *me_board_open_tip;
+	const char *me_board_no_parts;
 	const char *me_board_none;
 	const char *me_board_fc;
 	const char *me_board_fc16;
 	const char *me_board_dls;
 	const char *me_board_user;
 	const char *me_board_user16;
+	const char *me_board_fm16;
+	const char *me_board_harm16;
 	const char *me_board_user_none;
 	const char *me_board_user_tip;
 	const char *me_board_user_empty;
@@ -360,9 +533,13 @@ struct ui_texts {
 	const char *me_board_part;
 	const char *me_board_booting;
 	const char *me_board_idle;
+	const char *me_board_one_multi;
 	const char *me_board_unknown;
 	const char *me_board_off;
 	const char *me_board_known;
+	const char *me_board_extra_head;
+	const char *me_board_extra_note;
+	const char *me_board_extra_tip;
 	// Overview list (overview.cpp). Column headers that double as help
 	// keys keep their Japanese key (see headers_with_help call sites).
 	const char *ov_bighint;          // may start with \n
@@ -532,6 +709,8 @@ struct ui_texts {
 	// Sampling window (sampling_editor.cpp) and its toolbar button.
 	const char *bar_sampling;
 	const char *bar_player;
+	const char *bar_board;
+	const char *bar_keyboard;
 	const char *ply_idle;
 	const char *ply_prev;
 	const char *ply_play;
@@ -552,6 +731,23 @@ struct ui_texts {
 	const char *ply_clear;
 	const char *ply_path;
 	const char *ply_add_path;
+	const char *ply_list_empty;
+	// Keyboard window (keyboard_view.h, issue #212)
+	const char *kb_port;
+	const char *kb_port_tip;
+	const char *kb_channel;
+	const char *kb_fixed;
+	const char *kb_fixed_tip;
+	const char *kb_velocity_fmt;
+	const char *kb_octave_tip;
+	const char *kb_sustain;
+	const char *kb_all_off;
+	const char *kb_bend;
+	const char *kb_bend_tip;
+	const char *kb_mod;
+	const char *kb_mod_tip;
+	const char *kb_keys_tip;
+	const char *kb_knob_tip;
 	const char *dlg_wav_desc;
 	const char *smp_not_ready;
 	const char *smp_input;
@@ -923,6 +1119,18 @@ struct ui_texts {
 	const char *smp_make_bell_ratio;
 	const char *smp_make_bell_decay;
 	const char *smp_make_bell_note;
+	const char *smp_make_paint;
+	const char *smp_make_paint_clear;
+	const char *smp_make_paint_sweep;
+	const char *smp_make_paint_blink;
+	const char *smp_make_paint_dots;
+	const char *smp_make_paint_level;
+	const char *smp_make_paint_size;
+	const char *smp_make_paint_spacing;
+	const char *smp_make_paint_spacing_tip;
+	const char *smp_make_paint_tip;
+	const char *smp_make_paint_note;
+	const char *smp_make_view_loop_fmt;
 	const char *smp_make_vowel_morph;
 	const char *smp_make_vowel_to;
 	const char *smp_make_sine;
@@ -1002,19 +1210,63 @@ struct ui_texts {
 	const char *smp_card_m2a_tip;
 	const char *smp_card_m2a_warn;
 	const char *dlg_card_or_m2a_desc;
+	const char *settings_general;
+	const char *settings_language;
+	const char *settings_resampler;
+	const char *settings_sinc;
+	const char *settings_nearest;
+	const char *settings_driver;
+	const char *settings_control_panel;
+	const char *settings_title;
+	const char *settings_audio;
+	const char *settings_midi;
+	const char *settings_midi_inputs;
+	const char *settings_midi_outputs;
+	const char *settings_disconnected;
+	const char *settings_emulation;
+	const char *settings_native_fx;
+	const char *settings_thin_bends;
+	const char *settings_native_engine;
+	const char *settings_native_fx_tip;
+	const char *settings_thin_bends_tip;
+	const char *settings_native_engine_tip;
+	const char *settings_exclusive;
+	const char *settings_rate;
+	const char *settings_auto;
+	const char *settings_left;
+	const char *settings_right;
+	const char *settings_buffer;
+	const char *settings_latency;
+	const char *settings_opening;
+	const char *settings_volume;
+	const char *settings_dc;
+	const char *settings_limiter;
+	const char *settings_reset;
+	const char *settings_panic;
 };
 
-// Each language file defines one of these (never included directly).
-// Adding a language: append X(xx, "...") to UI_LANG_LIST in ui/lang.h,
-// add texts_xx.h defining xx_texts(), include it here. The switch below
-// derives from the same list, so a missing table is a compile error and
-// tools/check_texts.py verifies the rest.
-#include "ui/texts_ja.h"
-#include "ui/texts_en.h"
+// Each language has one table function, <code>_texts(), in ui/texts_<code>.h.
+// Those files are generated from locale/<code>/*.json by tools/locale_tool.py
+// (do not edit them; tools/check_texts.py fails when they and locale/ disagree).
+#include "ui/texts_tables.inc"
 
-inline const ui_texts &texts()
+namespace texts_detail {
+
+// Every member of ui_texts by name (generated from the struct above), so that a
+// translation file can address a text by its key.
+struct field {
+	const char *name;
+	const char *ui_texts::*member;
+};
+inline constexpr field FIELDS[] = {
+#define X(f) { #f, &ui_texts::f },
+#include "ui/texts_fields.inc"
+#undef X
+};
+
+inline const ui_texts &built_in(lang l)
 {
-	switch (get_lang()) {
+	switch (l) {
 #define X(code, name) \
 	case lang::code:  \
 		return code##_texts();
@@ -1024,6 +1276,81 @@ inline const ui_texts &texts()
 		break;
 	}
 	return en_texts(); // unreachable, and the English fallback
+}
+
+// The tables the program shows: the built-in ones, with the texts of any
+// translation files found in the settings folder laid over them.
+//
+//   <settings folder>/locale/<code>/*.json   (on Windows: %LOCALAPPDATA%/S-MU2000/locale/en/)
+//
+// Same files as locale/<code>/ in the repository. This is how a translation is
+// tried without building: copy a language's folder there, change the texts,
+// start the program again. Only keys that exist are taken, and a text whose
+// printf conversions differ from the built-in one is refused (it would crash
+// where it is formatted); both are said on stderr. Read once, at the first use.
+struct tables {
+	ui_texts t[NLANG];
+	std::deque<std::string> keep;         // the overriding texts (the tables point into these)
+	tables()
+	{
+		for (int i = 0; i < NLANG; i++)
+			t[i] = built_in(lang(i));
+		const std::string base = smu2000::config_dir();
+		if (base.empty())
+			return;
+		for (int i = 0; i < NLANG; i++) {
+			const std::string dir = smu2000::join(smu2000::join(base, "locale"), LANG_CODES[i]);
+			if (!smu2000::is_dir(dir))
+				continue;
+			int taken = 0;
+			for (const smu2000::dir_entry &e : smu2000::list_dir(dir)) {
+				if (e.name.size() < 6 || e.name.compare(e.name.size() - 5, 5, ".json") != 0)
+					continue;
+				std::string text;
+				std::vector<std::pair<std::string, std::string>> pairs;
+				int line = 0;
+				if (!locale_file::read(smu2000::join(dir, e.name), text)) {
+					std::fprintf(stderr, "locale/%s/%s: cannot read\n", LANG_CODES[i], e.name.c_str());
+					continue;
+				}
+				if (!locale_file::parse(text, pairs, line))
+					std::fprintf(stderr, "locale/%s/%s: line %d: not understood (the texts above it are used)\n",
+					             LANG_CODES[i], e.name.c_str(), line);
+				for (auto &kv : pairs) {
+					const field *f = nullptr;
+					for (const field &x : FIELDS)
+						if (kv.first == x.name) {
+							f = &x;
+							break;
+						}
+					if (!f) {
+						std::fprintf(stderr, "locale/%s/%s: \"%s\" is not a text of this version\n",
+						             LANG_CODES[i], e.name.c_str(), kv.first.c_str());
+						continue;
+					}
+					if (locale_file::printf_shape(kv.second.c_str()) != locale_file::printf_shape(t[i].*(f->member))) {
+						std::fprintf(stderr, "locale/%s/%s: \"%s\" must keep the same %%d / %%s as the original; not used\n",
+						             LANG_CODES[i], e.name.c_str(), kv.first.c_str());
+						continue;
+					}
+					keep.push_back(std::move(kv.second));
+					t[i].*(f->member) = keep.back().c_str();
+					taken++;
+				}
+			}
+			if (taken)
+				std::fprintf(stderr, "locale/%s: %d text(s) taken from %s\n", LANG_CODES[i], taken, dir.c_str());
+		}
+	}
+};
+
+} // namespace texts_detail
+
+inline const ui_texts &texts()
+{
+	static const texts_detail::tables all;
+	const int i = int(get_lang());
+	return all.t[i >= 0 && i < NLANG ? i : int(lang::en)];
 }
 
 // Reading a call site: UI_TEXT(id, "default") is texts().id, with the

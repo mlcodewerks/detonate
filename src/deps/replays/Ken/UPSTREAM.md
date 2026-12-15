@@ -1,8 +1,8 @@
 # Ken Silverman replay engine
 
 Vendored from arnaud-neny/rePlayer revision
-`ca89e1b62b462c9d54ea51f300b2b8283f668fd9`, directory
-[`source/Replays/Ken/ken`](https://github.com/arnaud-neny/rePlayer/tree/ca89e1b62b462c9d54ea51f300b2b8283f668fd9/source/Replays/Ken/ken).
+`67be78cbe7fb50335de3c6a49516d323c55f6ed4`, directory
+[`source/Replays/Ken/ken`](https://github.com/arnaud-neny/rePlayer/tree/67be78cbe7fb50335de3c6a49516d323c55f6ed4/source/Replays/Ken/ken).
 The upstream README and source attribution notices are retained. See also
 `../REPLAYER-LICENSE`. The rePlayer frontend and its settings/UI are not built.
 

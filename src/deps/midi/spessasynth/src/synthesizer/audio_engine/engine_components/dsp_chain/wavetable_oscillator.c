@@ -15,11 +15,12 @@
 
 /* ── Nearest-neighbor ────────────────────────────────────────────────────── */
 
-static bool get_sample_nearest(SS_Voice *v, float *out, int count, double step) {
+static bool get_sample_nearest(SS_Voice *v, double *out, int count, double step) {
 	SS_AudioSample *s = &v->sample;
 	double cur = s->cursor;
 	const float *data = s->sample_data;
 	bool has_looped = s->has_looped;
+	const int turn = s->turn;
 
 	if(s->is_looping) {
 		double loop_len = (double)(s->loop_end - s->loop_start);
@@ -29,6 +30,8 @@ static bool get_sample_nearest(SS_Voice *v, float *out, int count, double step) 
 				has_looped = true;
 			}
 			int floor_i = (int)cur;
+			/* Alternating loop: on the way back, read the reflection. */
+			if(floor_i > turn) floor_i = 2 * turn - floor_i;
 			out[i] = data[floor_i];
 			cur += step;
 		}
@@ -36,7 +39,7 @@ static bool get_sample_nearest(SS_Voice *v, float *out, int count, double step) 
 		for(int i = 0; i < count; i++) {
 			int floor_i = (int)cur;
 			if(floor_i >= (int)s->end) {
-				memset(out + i, 0, (count - i) * sizeof(float));
+				memset(out + i, 0, (count - i) * sizeof(double));
 				return false;
 			}
 			out[i] = data[floor_i];
@@ -50,11 +53,12 @@ static bool get_sample_nearest(SS_Voice *v, float *out, int count, double step) 
 
 /* ── Linear interpolation ────────────────────────────────────────────────── */
 
-static bool get_sample_linear(SS_Voice *v, float *out, int count, double step) {
+static bool get_sample_linear(SS_Voice *v, double *out, int count, double step) {
 	SS_AudioSample *s = &v->sample;
 	double cur = s->cursor;
 	const float *data = s->sample_data;
 	bool has_looped = s->has_looped;
+	const int turn = s->turn;
 
 	if(s->is_looping) {
 		double loop_len = (double)(s->loop_end - s->loop_start);
@@ -67,9 +71,13 @@ static bool get_sample_linear(SS_Voice *v, float *out, int count, double step) {
 			int ceil_i = floor_i + 1;
 			while(ceil_i >= (int)s->loop_end) ceil_i -= (int)loop_len;
 			const double frac = cur - (double)floor_i;
+			/* The fraction stays on the (virtual) cursor; only the points read
+			 * are reflected on the way back of an alternating loop. */
+			if(floor_i > turn) floor_i = 2 * turn - floor_i;
+			if(ceil_i > turn) ceil_i = 2 * turn - ceil_i;
 			const double lo = data[floor_i];
 			const double hi = data[ceil_i];
-			out[i] = (float)(lo + (hi - lo) * frac);
+			out[i] = lo + (hi - lo) * frac;
 			cur += step;
 		}
 	} else {
@@ -77,13 +85,13 @@ static bool get_sample_linear(SS_Voice *v, float *out, int count, double step) {
 			int floor_i = (int)cur;
 			int ceil_i = floor_i + 1;
 			if(ceil_i >= (int)s->end) {
-				memset(out + i, 0, (count - i) * sizeof(float));
+				memset(out + i, 0, (count - i) * sizeof(double));
 				return false;
 			}
 			const double frac = cur - (double)floor_i;
 			const double lo = data[floor_i];
 			const double hi = data[ceil_i];
-			out[i] = (float)(lo + (hi - lo) * frac);
+			out[i] = lo + (hi - lo) * frac;
 			cur += step;
 		}
 	}
@@ -94,59 +102,77 @@ static bool get_sample_linear(SS_Voice *v, float *out, int count, double step) {
 
 /* ── Hermite interpolation ───────────────────────────────────────────────── */
 
-static bool get_sample_hermite(SS_Voice *v, float *out, int count, double step) {
+static bool get_sample_hermite(SS_Voice *v, double *out, int count, double step) {
 	SS_AudioSample *s = &v->sample;
 	double cur = s->cursor;
 	const float *data = s->sample_data;
 	bool has_looped = s->has_looped;
 
+	/* The cubic runs between floor(cursor) and floor(cursor)+1, so the four
+	 * points are floor-1 .. floor+2, exactly as upstream's HermiteOscillator.
+	 * (An earlier version read floor .. floor+3 — the same cubic one segment
+	 * late, a constant one-sample lead on every sustained voice.) */
 	if(s->is_looping) {
-		int loop_len = (int)(s->loop_end - s->loop_start);
+		const int loop_start = (int)s->loop_start;
+		const int loop_end = (int)s->loop_end;
+		const int loop_len = loop_end - loop_start;
+		const int turn = s->turn;
 		for(int i = 0; i < count; i++) {
-			while(cur >= (double)s->loop_end) {
+			while(cur >= (double)loop_end) {
 				cur -= (double)loop_len;
 				has_looped = true;
 			}
 			int y0 = (int)cur;
-			int y1 = y0 + 1, y2 = y0 + 2, y3 = y0 + 3;
+			int ym1 = y0 - 1, y1 = y0 + 1, y2 = y0 + 2;
 			const double t = cur - (double)y0;
-			/* A single subtraction is not enough when the loop is shorter than
-			 * the interpolation window (e.g. OmegaGMGS2.sf2 Crash Cymbal, loop
-			 * length 1) */
-			while(y1 >= (int)s->loop_end) y1 -= loop_len;
-			while(y2 >= (int)s->loop_end) y2 -= loop_len;
-			while(y3 >= (int)s->loop_end) y3 -= loop_len;
-			const double xm1 = data[y0];
-			const double x0 = data[y1];
-			const double x1 = data[y2];
-			const double x2 = data[y3];
+			/* After looping the point before the loop start is the loop's last
+			 * point; before the first loop it is the raw sample data, and there
+			 * is no point before index 0 so it is duplicated. */
+			if(has_looped) {
+				if(ym1 < loop_start) ym1 += loop_len;
+			} else if(ym1 < 0) ym1 = 0;
+			/* While (not a single subtraction): the loop can be shorter than the
+			 * interpolation window (e.g. OmegaGMGS2.sf2 Crash Cymbal, length 1). */
+			while(y1 >= loop_end) y1 -= loop_len;
+			while(y2 >= loop_end) y2 -= loop_len;
+			/* Alternating loop: reflect any point past the turn. */
+			if(ym1 > turn) ym1 = 2 * turn - ym1;
+			if(y0 > turn) y0 = 2 * turn - y0;
+			if(y1 > turn) y1 = 2 * turn - y1;
+			if(y2 > turn) y2 = 2 * turn - y2;
+			const double xm1 = data[ym1];
+			const double x0 = data[y0];
+			const double x1 = data[y1];
+			const double x2 = data[y2];
 			const double c = (x1 - xm1) * 0.5;
 			const double vv = x0 - x1;
 			const double w = c + vv;
 			const double a = w + vv + (x2 - x0) * 0.5;
 			const double b = w + a;
-			out[i] = (float)(((a * t - b) * t + c) * t + x0);
+			out[i] = ((a * t - b) * t + c) * t + x0;
 			cur += step;
 		}
 	} else {
+		const int end = (int)s->end;
 		for(int i = 0; i < count; i++) {
-			int y0 = (int)cur;
-			int y1 = y0 + 1, y2 = y0 + 2, y3 = y0 + 3;
-			const double t = cur - (double)y0;
-			if(y1 >= (int)s->end || y2 >= (int)s->end || y3 >= (int)s->end) {
-				memset(out + i, 0, (count - i) * sizeof(float));
+			const int y0 = (int)cur;
+			/* Upstream ends only when the next point is out of range; the
+			 * window's outer points duplicate the edges instead. */
+			if(y0 + 1 >= end) {
+				memset(out + i, 0, (count - i) * sizeof(double));
 				return false;
 			}
-			const double xm1 = data[y0];
-			const double x0 = data[y1];
-			const double x1 = data[y2];
-			const double x2 = data[y3];
+			const double t = cur - (double)y0;
+			const double xm1 = data[y0 > 0 ? y0 - 1 : 0];
+			const double x0 = data[y0];
+			const double x1 = data[y0 + 1];
+			const double x2 = data[y0 + 2 < end ? y0 + 2 : end - 1];
 			const double c = (x1 - xm1) * 0.5;
 			const double vv = x0 - x1;
 			const double w = c + vv;
 			const double a = w + vv + (x2 - x0) * 0.5;
 			const double b = w + a;
-			out[i] = (float)(((a * t - b) * t + c) * t + x0);
+			out[i] = ((a * t - b) * t + c) * t + x0;
 			cur += step;
 		}
 	}
@@ -259,9 +285,9 @@ static inline void sinc_span(double step, double *scale_out, int *half_out) {
 
 /* loop_length of zero means the sample is not looping, and indices clamp to
  * the buffer instead of wrapping. */
-static float itpSinc(const float *buf, double pos, double step,
+static double itpSinc(const float *buf, double pos, double step,
                      size_t loop_start, size_t loop_end, size_t loop_length,
-                     size_t buffer_length, bool has_looped) {
+                     long turn, size_t buffer_length, bool has_looped) {
 	const double base_f = floor(pos);
 	const long base = (long)base_f;
 	const double fraction = pos - base_f;
@@ -289,6 +315,9 @@ static float itpSinc(const float *buf, double pos, double step,
 				const long wrapped = (long)(((size_t)(behind - 1)) % loop_length);
 				at = (long)loop_end - 1 - wrapped;
 			}
+			/* Alternating loop: reflect the wrapped point. The reflection is
+			 * always inside the loop, so it precedes the buffer checks. */
+			if(at > turn) at = 2 * turn - at;
 		}
 		if(at < 0) continue;
 		if(buffer_length && at >= buffer_length) break;
@@ -298,10 +327,10 @@ static float itpSinc(const float *buf, double pos, double step,
 	}
 	/* Normalised by the weights actually summed, so every fractional position
 	 * has unity DC gain even where the window is truncated at an edge. */
-	return density > 0.0 ? (float)(sum / density) : 0.0f;
+	return density > 0.0 ? sum / density : 0.0;
 }
 
-static bool get_sample_sinc(SS_Voice *v, float *out, int count, double step) {
+static bool get_sample_sinc(SS_Voice *v, double *out, int count, double step) {
 	SS_AudioSample *s = &v->sample;
 	double cur = s->cursor;
 	const float *data = s->sample_data;
@@ -315,16 +344,16 @@ static bool get_sample_sinc(SS_Voice *v, float *out, int count, double step) {
 				has_looped = true;
 			}
 			out[i] = itpSinc(data, cur, step, s->loop_start, s->loop_end,
-			                 (size_t)loop_len, s->sample_data_len, has_looped);
+			                 (size_t)loop_len, (long)s->turn, s->sample_data_len, has_looped);
 			cur += step;
 		}
 	} else {
 		for(int i = 0; i < count; i++) {
 			if(cur >= (double)s->end) {
-				memset(out + i, 0, (count - i) * sizeof(float));
+				memset(out + i, 0, (count - i) * sizeof(double));
 				return false;
 			}
-			out[i] = itpSinc(data, cur, step, 0, 0, 0, s->sample_data_len, false);
+			out[i] = itpSinc(data, cur, step, 0, 0, 0, (long)SS_ALTERNATING_OFF, s->sample_data_len, false);
 			cur += step;
 		}
 	}
@@ -335,13 +364,14 @@ static bool get_sample_sinc(SS_Voice *v, float *out, int count, double step) {
 
 /* ── Public dispatch ─────────────────────────────────────────────────────── */
 
-bool ss_wavetable_get_sample(SS_Voice *v, float *out, int count,
+bool ss_wavetable_get_sample(SS_Voice *v, double *out, int count,
                              SS_InterpolationType interp) {
 	double step = v->current_tuning_calculated * (double)v->sample.playback_step;
 
-	if(step == 1.0) {
-		return get_sample_nearest(v, out, count, step);
-	}
+	/* No shortcut for step == 1.0: the nearest path reads one more sample at
+	 * the end of a non-looped sample than the interpolated paths do, so at
+	 * unit step it must still run the configured interpolation (upstream has
+	 * no such branch; the click was audible on one-shot 48 kHz samples). */
 	switch(interp) {
 		case SS_INTERP_SINC:
 			return get_sample_sinc(v, out, count, step);

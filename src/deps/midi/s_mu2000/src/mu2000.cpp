@@ -17,6 +17,7 @@
 #include "xg/fx_params.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +25,6 @@
 
 #include "compat/platform.h"
 #include "compat/realtime.h"
-
 
 namespace {
 
@@ -317,7 +317,8 @@ void mu2000::set_threaded(bool on)
 // 頼まれていて、台数が境を超えていなければ別スレッドにする。そうでなければ 1 本に戻す
 void mu2000::apply_threading()
 {
-	const bool on = m_want_threaded && g_live_instances.load(std::memory_order_relaxed) <= threaded_max();
+	const bool on = m_want_threaded && !m_slave_retry &&
+		g_live_instances.load(std::memory_order_relaxed) <= threaded_max();
 	if (on == m_slave_thread.joinable())
 		return;
 
@@ -332,6 +333,7 @@ void mu2000::apply_threading()
 	// 合図の数は前に回した分だけ進んでいるので、今の数から待ち始める（0 からだと着いた途端に 1 サンプル余計に回す）
 	const u64 seen = m_slave_go.load(std::memory_order_acquire);
 	m_slave_done.store(seen, std::memory_order_release);
+	m_slave_started.store(seen, std::memory_order_release);
 	m_slave_thread = std::thread([this, seen] { slave_loop(seen); });
 }
 
@@ -339,6 +341,14 @@ void mu2000::apply_threading()
 #ifndef SLAVE_SPINS
 #define SLAVE_SPINS 20000
 #endif
+
+// The audio thread must never spin indefinitely while waiting for the slave:
+// an RT-priority host may be restricted to the same CPU as the lower-priority
+// slave, preventing the slave from running until the audio thread blocks.
+// The bounded spin retains the cheap parallel hand-off on multiple CPUs.
+static constexpr int SLAVE_SYNC_SPINS = 8192;
+static constexpr u32 SLAVE_STARVE_LIMIT = 4;
+static constexpr u32 SLAVE_RETRY_SAMPLES = 44100; // 1 s at the native rate
 
 void mu2000::slave_loop(u64 seen)
 {
@@ -368,9 +378,14 @@ void mu2000::slave_loop(u64 seen)
 		if (m_slave_quit.load(std::memory_order_relaxed))
 			return;
 
+		m_slave_started.store(seen, std::memory_order_release);
 		m_slave_l = m_slave_r = 0;
 		m_swps.run_sample(m_slave_l, m_slave_r);
-		m_slave_done.store(seen, std::memory_order_release);
+		// seq_cst on both sides (here and the audio thread's wait below): either this load sees
+		// the waiter, or the waiter's own check sees the new value and does not sleep
+		m_slave_done.store(seen, std::memory_order_seq_cst);
+		if (m_master_waiting.load(std::memory_order_seq_cst))
+			m_slave_done.notify_one();
 	}
 }
 
@@ -1765,11 +1780,11 @@ void mu2000::native_learn_start(u32 rec)
 				m_ne_learn_dirty++;
 				if (std::getenv("SMU2000_NATIVE_DEBUG"))
 					std::fprintf(stderr, "写し取りが汚れた: すでに %d 個、新しい鍵 %016llx 重なり %016llx\n",
-					             __builtin_popcountll(m_learn_keyed),
+					             std::popcount(m_learn_keyed),
 					             (unsigned long long)m_learn_mask,
 					             (unsigned long long)(m_learn_mask & m_learn_keyed));
 			}
-			if (__builtin_popcountll(m_learn_keyed) < m_learn_want) {
+			if (std::popcount(m_learn_keyed) < m_learn_want) {
 				// **firmware がこちらの鳴っているスロットを取ったか**を見る。
 				// firmware は native の使用中を知らないので、声が増えると
 				// 奪い合いになり、写し取りに 2 つの音の値が混ざる
@@ -1792,7 +1807,7 @@ void mu2000::native_learn_start(u32 rec)
 			// 37ms 遅れて鳴らす音色があり、打ち切ると片方しか写し取れない。
 			// 長く占有すると、その間ほかの音色が写し取りを始められないので、
 			// そろったら 5ms で切り上げる
-			m_learn_left = __builtin_popcountll(m_learn_keyed) >= m_learn_want
+			m_learn_left = std::popcount(m_learn_keyed) >= m_learn_want
 			             ? 44100 / 200 : 44100 / 16;
 			break;
 		default: break;
@@ -1974,7 +1989,7 @@ void mu2000::native_learn_finish()
 	const int ncal = int(cals.size());
 	if (std::getenv("SMU2000_NATIVE_DEBUG")) {
 		std::fprintf(stderr, "learn rec=%06x 要素 %d 写し %d 鍵いた %d part=%d ctx=%08x\n",
-		             m_learn_rec, nel, ncal, __builtin_popcountll(m_learn_keyed),
+		             m_learn_rec, nel, ncal, std::popcount(m_learn_keyed),
 		             m_learn_part, m_ndrv.part_ctx(m_learn_part));
 		for (int k = 0; k < ncal; k++) {
 			const xg::nv::voice_cal &c = cals[size_t(k)];
@@ -2485,7 +2500,9 @@ void mu2000::draw_voice_fields()
 	}
 	// **絵は 16 行 × 16 ビットを左から 5 ビットずつ**（6.190）。
 	// 外字 0・1・2 が上半分（行 0-7）、4・5・6 が下半分（行 8-15）。
-	// いちばん右の 1 列（bit0）は出さない
+	// いちばん右の 1 列（bit0）は、その隣の外字 3・7 の bit4（issue #192。firmware と同じ置き場）。
+	// 外字 3・7 の残りの 4 ビットは決まった形のセグメントの点け消しで firmware の持ち物なので、
+	// そこは触らず、こちらの持ち物にもしない（firmware があとから同じ値を書く）
 	for (int y = 0; y < 16; y++) {
 		if (m_vf_icon[y] == ico[y]) {
 			for (int c = 0; c < 3; c++)
@@ -2498,6 +2515,8 @@ void mu2000::draw_voice_fields()
 			m_lcd.set_cg_owned(at, true);
 			m_lcd.poke_cgram(at, u8((ico[y] >> (11 - c * 5)) & 0x1f));
 		}
+		const u32 edge = u32((y < 8 ? 3 : 7) * 8 + (y & 7));
+		m_lcd.poke_cgram(edge, u8((m_lcd.cgram()[edge] & 0x0f) | ((ico[y] & 1) << 4)));
 	}
 }
 
@@ -3275,11 +3294,12 @@ void mu2000::plg_tx_byte(int chan, u8 targets, u8 byte)
 		return;
 	}
 	// 架空のボードは PLG1〜3 に挿さっている。宛て先の印（下 3 ビット）が立っている差込口ごとに、
-	// SysEx を 1 つずつ組み立てて読む
+	// SysEx を 1 つずつ組み立てて読む。増設の差込口（PLG-4〜）に firmware は話しかけてこないが、3 枚全部に宛てたもの
+	// （パネルで音色を変えたときの 4C 08 pp 01〜03、XG System On）は同じ線に乗っているものとして聞く。答えは返さない
 	if (chan != 3 || byte >= 0xf8)
 		return;
 	for (vb_slot &vs : m_vbs) {
-		if (!vs.kind || !((targets >> vs.index) & 1))
+		if (!vs.kind || !(vs.extra() ? (targets & 7) == 7 : (targets >> vs.index) & 1))
 			continue;
 		if (byte == 0xf0)
 			vs.msg.clear();
@@ -3326,7 +3346,10 @@ void mu2000::set_virtual_board(int kind, int part, int slot)
 	if (slot < 0 || slot >= PLG_SLOTS)
 		return;
 	vb_slot &s = m_vbs[size_t(slot)];
-	kind = kind >= VBOARD_FC && kind <= VBOARD_USER16 ? kind : VBOARD_NONE;
+	kind = kind >= VBOARD_FC && kind < VBOARD_KINDS ? kind : VBOARD_NONE;
+	// 増設の差込口（PLG-4〜）には 1 パートのボードだけ（マルチパートのボードは firmware に口 E を割り当ててもらう）
+	if (board_slot_extra(slot) && board_is_multi(kind))
+		kind = VBOARD_NONE;
 	part = std::clamp(part, 0, 63);
 	if (kind == s.kind && part == s.part && s.on)
 		return;
@@ -3385,6 +3408,23 @@ void mu2000::vb_bank_from_ram(vb_slot &s)
 	const u32 pb = xg::ram::part_base(s.part);
 	s.bank[0] = s.bank_next[0] = m_ram[pb + 0x01];
 	s.bank[1] = s.bank_next[1] = m_ram[pb + 0x02];
+	s.ram_seen[0] = m_ram[pb + 0x01];
+	s.ram_seen[1] = m_ram[pb + 0x02];
+	s.ram_seen[2] = m_ram[pb + 0x03];
+}
+
+// firmware が知らないボード（増設の差込口、起動のあとで挿したボード）は、パネルや SysEx で音色を変えても何も知らせてもらえない。
+// ワーク RAM のバンクとプログラムが**変わったとき**だけ、それに合わせる（MIDI のバンクセレクトは vb_tap が先に追っているので、
+// RAM が後から同じ値になっても何も起きない。RAM が古い間にボードを戻してしまうこともない）
+void mu2000::vb_follow_ram(vb_slot &s)
+{
+	const u32 pb = xg::ram::part_base(s.part);
+	const u8 now[3] = { m_ram[pb + 0x01], m_ram[pb + 0x02], m_ram[pb + 0x03] };
+	if (now[0] != s.ram_seen[0] || now[1] != s.ram_seen[1])
+		vb_set_bank(s, now[0], now[1]);
+	if (now[2] != s.ram_seen[2] && now[2] < 128)
+		s.program(now[2]);
+	std::copy(now, now + 3, s.ram_seen);
 }
 
 // バンクが変わった。ボードのバンクから外れたら、鳴っている音を止める
@@ -3421,7 +3461,8 @@ void mu2000::vb_from_firmware(vb_slot &s, const std::vector<u8> &m)
 			if (s.kind == VBOARD_USER || s.kind == VBOARD_USER16)
 				std::snprintf(name, sizeof(name), "%-14.14s", m_vb_user_board ? m_vb_user_board->name : "MY BOARD");
 			else if (s.kind != VBOARD_FC)
-				std::snprintf(name, sizeof(name), "%-14.14s", s.kind == VBOARD_DLS ? "DLS BOARD" : "FC16 BOARD");
+				std::snprintf(name, sizeof(name), "%-14.14s", s.kind == VBOARD_DLS ? "DLS BOARD" : s.kind == VBOARD_FM16 ? "FM BOARD" :
+				              s.kind == VBOARD_HARM16 ? "HARMONIC" : "FC16 BOARD");      // 液晶に出るのは 10 文字まで
 			r.insert(r.end(), name, name + 14);
 			break;
 		}
@@ -3461,7 +3502,7 @@ void mu2000::vb_from_firmware(vb_slot &s, const std::vector<u8> &m)
 	// 機種 4F: 音色の名前（7F 10 00 <MSB> <LSB> <プログラム> 08）。答えは文字数と 8 文字。液晶の音色名の所に出る
 	if ((m[2] & 0xf0) == 0x30 && m[3] == 0x4f && m.size() == 12 && m[4] == 0x7f && m[5] == 0x10 && m[6] == 0x00) {
 		std::vector<u8> r = { 0xf0, 0x43, u8(0x10 | (m[2] & 15)), 0x4f, 0x7f, 0x10, 0x00, 0x08 };
-		const char *name = s.kind == VBOARD_USER ? s.user.program_name(m[9]) : smu2000::vboard::fc_program_name(m[9]);
+		const char *name = s.kind == VBOARD_USER ? s.user.program_name(m[9]) : s.fc.name(m[9]);
 		r.insert(r.end(), name, name + 8);
 		reply(std::move(r));
 		return;
@@ -3495,7 +3536,7 @@ void mu2000::vb_from_firmware(vb_slot &s, const std::vector<u8> &m)
 	else if (m[4] == 0x08 && m[5] == s.part && s.part < 16 && m[6] == 0x02)
 		vb_set_bank(s, s.bank[0], m[7]);
 	else if (m[4] == 0x08 && m[5] == s.part && s.part < 16 && m[6] == 0x03)
-		s.midi(0xc0, m[7], 0);
+		s.program(m[7]);
 	// XG System On。firmware は起動の終わりにこれをボードへ送るが、パートの音色は電源を切る前のものを
 	// 持ち越していて、それをボードへは知らせてこない（起動し直した直後、液晶はボードの音色なのに
 	// ボードが鳴らなかった）。少し待ってから、firmware が持っているバンクに合わせる
@@ -3524,8 +3565,10 @@ void mu2000::vb_tap(vb_slot &s, u8 byte, int port)
 			if (xg && sx[4] == 0x70 && sx[5] == s.assign_mid() && sx[6] == 0x00)
 				vb_assign(s, sx[7]);
 			else if ((xg && sx[4] == 0x00 && sx[5] == 0x00 && sx[6] == 0x7e) ||
-			         (sx.size() == 5 && sx[1] == 0x7e && sx[3] == 0x09 && sx[4] == 0x01))
+			         (sx.size() == 5 && sx[1] == 0x7e && sx[3] == 0x09 && sx[4] == 0x01)) {
 				vb_set_bank(s, 0, 0);
+				s.fc.clear_edits();
+			}
 			sx.clear();
 		} else if ((byte & 0x80) || sx.size() >= 8) {
 			sx.clear();
@@ -3594,6 +3637,8 @@ void mu2000::vb16_reset(bool voices)
 	if (voices) {
 		m_vb_dls.reset();
 		m_vb_user16.reset();
+		m_vb_fm.reset();
+		m_vb_harm.reset();
 		m_vb16_parse = vb_parse();
 		m_vb16_sx.clear();
 	}
@@ -3604,16 +3649,15 @@ void mu2000::vb16_gain(vb_chan &c)
 	const float vol = smu2000::vboard::level_of(c.vol) * smu2000::vboard::level_of(c.exp);
 	float pl = 1, pr = 1;
 	smu2000::vboard::pan_of(c.pan, pl, pr);
-	const float rev = smu2000::vboard::level_of(c.rev), cho = smu2000::vboard::level_of(c.cho);
+	using smu2000::vboard::send_of;
 	c.gain[0] = vol * pl;
 	c.gain[1] = vol * pr;
-	c.gain[2] = vol * pl * rev;
-	c.gain[3] = vol * pr * rev;
-	c.gain[4] = vol * pl * cho;
-	c.gain[5] = vol * pr * cho;
-	const float var = smu2000::vboard::level_of(c.var);
-	c.gain[6] = vol * pl * var;
-	c.gain[7] = vol * pr * var;
+	c.gain[2] = vol * pl * send_of(c.rev, c.pan, false);
+	c.gain[3] = vol * pr * send_of(c.rev, c.pan, true);
+	c.gain[4] = vol * pl * send_of(c.cho, c.pan, false);
+	c.gain[5] = vol * pr * send_of(c.cho, c.pan, true);
+	c.gain[6] = vol * pl * send_of(c.var, c.pan, false);
+	c.gain[7] = vol * pr * send_of(c.var, c.pan, true);
 }
 
 void mu2000::set_board_insert(int channel, int slot)
@@ -3627,7 +3671,8 @@ void mu2000::board_midi_in(u8 byte)
 {
 	if (!(multi_kind() != 0) || byte >= 0xf8)
 		return;
-	const bool dls = multi_kind() == VBOARD_DLS, user = multi_kind() == VBOARD_USER16;
+	const bool dls = multi_kind() == VBOARD_DLS, user = multi_kind() == VBOARD_USER16, fm = multi_kind() == VBOARD_FM16;
+	const bool harm = multi_kind() == VBOARD_HARM16;
 	// SysEx は、リセット（XG System On F0 43 1n 4C 00 00 7E 00 F7、GM System On F0 7E 7F 09 01 F7、
 	// GS リセット F0 41 dd 42 12 40 00 7F 00 41 F7）と、DLS のボードではドラムのパートの指定を読む:
 	//   GS「リズムパートに使う」 F0 41 dd 42 12 40 1x 15 vv 和 F7（x = 0 はチャンネル 10、1-9 は 1-9、A-F は 11-16。vv = 0 でメロディ）
@@ -3646,8 +3691,12 @@ void mu2000::board_midi_in(u8 byte)
 			} else if (gs && (sx[6] & 0xf0) == 0x10 && sx[7] == 0x15) {
 				const int x = sx[6] & 15;
 				m_vb_dls.set_drum(x == 0 ? 9 : x <= 9 ? x - 1 : x, sx[8] != 0);
+				m_vb_fm.set_drum(x == 0 ? 9 : x <= 9 ? x - 1 : x, sx[8] != 0);
+				m_vb_harm.set_drum(x == 0 ? 9 : x <= 9 ? x - 1 : x, sx[8] != 0);
 			} else if (xg && sx[4] == 0x08 && sx[5] < 16 && sx[6] == 0x07) {
 				m_vb_dls.set_drum(sx[5], sx[7] != 0);
+				m_vb_fm.set_drum(sx[5], sx[7] != 0);
+				m_vb_harm.set_drum(sx[5], sx[7] != 0);
 			}
 			m_vb16_sx.clear();
 		} else if ((byte & 0x80) || m_vb16_sx.size() >= 12) {
@@ -3716,6 +3765,10 @@ void mu2000::board_midi_in(u8 byte)
 				m_vb_dls.midi(p.status, 121, 0);
 			} else if (user) {
 				m_vb_user16.midi(p.status, 121, 0);
+			} else if (fm) {
+				m_vb_fm.midi(p.status, 121, 0);
+			} else if (harm) {
+				m_vb_harm.midi(p.status, 121, 0);
 			} else {
 				c.fc.midi(0xe0, 0x00, 0x40);
 				c.fc.midi(0xb0, 1, 0);
@@ -3728,6 +3781,10 @@ void mu2000::board_midi_in(u8 byte)
 		m_vb_dls.midi(p.status, p.d[0], need == 2 ? p.d[1] : 0);
 	else if (user)
 		m_vb_user16.midi(p.status, p.d[0], need == 2 ? p.d[1] : 0);
+	else if (fm)
+		m_vb_fm.midi(p.status, p.d[0], need == 2 ? p.d[1] : 0);
+	else if (harm)
+		m_vb_harm.midi(p.status, p.d[0], need == 2 ? p.d[1] : 0);
 	else
 		c.fc.midi(p.status, p.d[0], need == 2 ? p.d[1] : 0);
 }
@@ -3750,8 +3807,18 @@ std::vector<mu2000::board_voice> mu2000::board_voices() const
 			for (const smu2000::vboard::dls_instrument &i : bank->instruments)
 				add(i.drum, i.msb, i.lsb, i.program, i.name.c_str());
 	} else if (kind == VBOARD_FC16) {
-		for (int i = 0; i < 16; i++)
-			add(false, 0, 0, u8(i), smu2000::vboard::fc_program_name(i));
+		// 初期の音色は 16 個（17 以降はそのくり返し）。音色の組を開いていれば 128 個とも自分の音色
+		for (int i = 0; i < (m_vb_fc_bank[FC_BANK_MULTI] ? 128 : 16); i++)
+			add(false, 0, 0, u8(i), m_vb16[0].fc.name(i));
+	} else if (kind == VBOARD_FM16) {
+		// プログラム番号は GM の並び（分類ごとに 2 つの音色を 4 つずつ）。ドラムは 1 つ
+		for (int i = 0; i < 128; i++)
+			add(false, 0, 0, u8(i), m_vb_fm.voice_of(i).name);
+		add(true, 0, 0, 0, "FM Kit");
+	} else if (kind == VBOARD_HARM16) {
+		for (int i = 0; i < 128; i++)
+			add(false, 0, 0, u8(i), m_vb_harm.voice_of(i).name);
+		add(true, 0, 0, 0, "Hm Kit");
 	} else if (kind == VBOARD_USER16 && m_vb_user_board) {
 		for (int i = 0; i < smu2000::vboard::user_board::PROGRAMS; i++)
 			if (const auto &p = m_vb_user_board->program[size_t(i)])
@@ -3788,12 +3855,25 @@ void mu2000::board_parts(board_part out[16])
 			m_vb_dls.channel_voice(i, o.msb, o.lsb, o.program, o.drum, ins);
 			if (ins)
 				name = ins->name.c_str();
+		} else if (multi_kind() == VBOARD_FM16) {
+			o.program = m_vb_fm.program(i);
+			o.drum = m_vb_fm.drum(i);
+			if (o.drum) {
+				name = "FM Kit";
+			} else {
+				std::snprintf(o.name, sizeof(o.name), "%s", m_vb_fm.voice_of(o.program).name);
+				continue;                  // 名前はもう入れた（写しなので、下の name では渡せない）
+			}
+		} else if (multi_kind() == VBOARD_HARM16) {
+			o.program = m_vb_harm.program(i);
+			o.drum = m_vb_harm.drum(i);
+			name = o.drum ? "Hm Kit" : m_vb_harm.voice_of(o.program).name;
 		} else if (multi_kind() == VBOARD_USER16) {
 			o.program = m_vb_user16.program(i);
 			name = m_vb_user16.program_name(o.program);
 		} else if (multi_kind() == VBOARD_FC16) {
 			o.program = c.fc.program();
-			name = smu2000::vboard::fc_program_name(o.program);
+			name = c.fc.name(o.program);
 		}
 		std::snprintf(o.name, sizeof(o.name), "%s", name);
 	}
@@ -3848,6 +3928,24 @@ bool mu2000::vb16_mix(float bus[][2])
 				if (ch[i][0] != 0.0f || ch[i][1] != 0.0f)
 					mix(m_vb16[size_t(i)], ch[i][0], ch[i][1]);
 		}
+	} else if (multi_kind() == VBOARD_FM16) {
+		if (m_vb_fm.sounding()) {
+			any = true;
+			float ch[16] = {};
+			m_vb_fm.render(ch);
+			for (int i = 0; i < 16; i++)
+				if (ch[i] != 0.0f)
+					mix(m_vb16[size_t(i)], ch[i], ch[i]);
+		}
+	} else if (multi_kind() == VBOARD_HARM16) {
+		if (m_vb_harm.sounding()) {
+			any = true;
+			float ch[16] = {};
+			m_vb_harm.render(ch);
+			for (int i = 0; i < 16; i++)
+				if (ch[i] != 0.0f)
+					mix(m_vb16[size_t(i)], ch[i], ch[i]);
+		}
 	} else if (multi_kind() == VBOARD_USER16) {
 		if (m_vb_user16.sounding()) {
 			any = true;
@@ -3874,6 +3972,9 @@ bool mu2000::vb1_mix(vb_slot &s, float bus[][2])
 {
 	if (s.resync && !--s.resync)
 		vb_bank_from_ram(s);
+	// firmware が知らないボードは、ワーク RAM を 256 サンプル（6ms）ごとに見て音色の変更を追う
+	if (!s.known && s.on && !(++s.poll & 255))
+		vb_follow_ram(s);
 	const bool user = s.kind == VBOARD_USER;
 	if (!(user ? s.user.sounding() : s.fc.sounding()))
 		return false;
@@ -3883,13 +3984,14 @@ bool mu2000::vb1_mix(vb_slot &s, float bus[][2])
 		const float vol = smu2000::vboard::level_of(m_ram[pb + 0x0b]) * smu2000::vboard::level_of(m_ram[pb + xg::ram::PART_EXP]);
 		float pl = 1, pr = 1;
 		smu2000::vboard::pan_of(m_ram[pb + 0x0e], pl, pr);
-		const float cho = smu2000::vboard::level_of(m_ram[pb + 0x12]), rev = smu2000::vboard::level_of(m_ram[pb + 0x13]);
+		using smu2000::vboard::send_of;
+		const int pan = m_ram[pb + 0x0e], cho = m_ram[pb + 0x12], rev = m_ram[pb + 0x13];
 		s.gain[0] = vol * pl;
 		s.gain[1] = vol * pr;
-		s.gain[2] = vol * pl * rev;
-		s.gain[3] = vol * pr * rev;
-		s.gain[4] = vol * pl * cho;
-		s.gain[5] = vol * pr * cho;
+		s.gain[2] = vol * pl * send_of(rev, pan, false);
+		s.gain[3] = vol * pr * send_of(rev, pan, true);
+		s.gain[4] = vol * pl * send_of(cho, pan, false);
+		s.gain[5] = vol * pr * send_of(cho, pan, true);
 	}
 	float v;
 	if (user) {
@@ -3970,9 +4072,18 @@ void mu2000::run_sample(s32 &left, s32 &right)
 		}
 	}
 
-	// 台数が変わっていたら別スレッドの使い方を見直す（8192 サンプルごと）
-	if (m_want_threaded && !(++m_thread_check & 0x1fff))
-		apply_threading();
+	// Reevaluate the number of active instances every 8192 samples as before.
+	// After repeated unscheduled hand-offs, run sequentially for one second,
+	// then probe parallelism again. No platform-specific affinity API needed.
+	if (m_want_threaded) {
+		if (m_slave_retry) {
+			if (m_slave_thread.joinable())
+				apply_threading(); // retire the worker before starting this sample
+			if (--m_slave_retry == 0)
+				apply_threading();
+		} else if (!(++m_thread_check & 0x1fff))
+			apply_threading();
+	}
 
 	m_sample_count++;
 
@@ -4199,8 +4310,27 @@ void mu2000::run_sample(s32 &left, s32 &right)
 		m_slave_go.store(tag, std::memory_order_release);
 		m_slave_go.notify_one();   // 眠っていたら起こす。起きていれば素通り
 		m_swpm.run_sample(lm, rm);
-		while (m_slave_done.load(std::memory_order_acquire) != tag)
+		int spins = 0;
+		while (m_slave_done.load(std::memory_order_acquire) != tag &&
+		       ++spins < SLAVE_SYNC_SPINS)
 			smu2000::cpu_pause();
+		if (m_slave_done.load(std::memory_order_acquire) != tag) {
+			// Sleeping releases the CPU even if the host's audio thread has
+			// higher priority. The worker notifies when its sample is ready.
+			// Only a *late start* (as opposed to slow DSP) counts as a
+			// scheduling stall and can trigger a temporary serial fallback.
+			const bool late = m_slave_started.load(std::memory_order_acquire) != tag;
+			m_master_waiting.store(true, std::memory_order_seq_cst);
+			for (u64 now; (now = m_slave_done.load(std::memory_order_seq_cst)) != tag;)
+				m_slave_done.wait(now, std::memory_order_acquire);
+			m_master_waiting.store(false, std::memory_order_relaxed);
+			if (late && ++m_slave_late_starts >= SLAVE_STARVE_LIMIT) {
+				m_slave_retry = SLAVE_RETRY_SAMPLES;
+				m_slave_late_starts = 0;
+			} else if (!late)
+				m_slave_late_starts = 0;
+		} else
+			m_slave_late_starts = 0;
 		ls = m_slave_l;
 		rs = m_slave_r;
 	} else {
@@ -4291,7 +4421,7 @@ namespace {
 
 // 保存の形。中身の並びを変えたら上げる
 constexpr u32 STATE_MAGIC   = 0x554d3253;   // "S2MU"
-constexpr u32 STATE_VERSION = 15;  // 15: MEG の書き換わった命令（6.238） / 14: MEG の静まった区画（6.237） / 13: d80000（LCD のコントラスト） / 2: MIDI の入口が A/B の 2 口になった / 3: SWP30 のピッチ EG / 4: サンプリングの録音の位置 / 5: SmartMedia の命令の途中 / 6: MEG の印と 2 つ目の idx / 7: USB の口（C・D）の受け取り途中 / 8: 2 つ目の A/D 変換器（AN4 = HOST SELECT） / 9: SWP30 の書き込みの待ち / 10: USB のコマンド（M37640 からの知らせ） / 11: 液晶の「native の持ち物」（6.188） / 12: 外字の「native の持ち物」（6.190）
+constexpr u32 STATE_VERSION = 17;  // 17: SWP30 のフィルタ 2 の滑っている途中の切る高さ / 16: SWP30 の滑っている途中の切る高さ / 15: MEG の書き換わった命令（6.238） / 14: MEG の静まった区画（6.237） / 13: d80000（LCD のコントラスト） / 2: MIDI の入口が A/B の 2 口になった / 3: SWP30 のピッチ EG / 4: サンプリングの録音の位置 / 5: SmartMedia の命令の途中 / 6: MEG の印と 2 つ目の idx / 7: USB の口（C・D）の受け取り途中 / 8: 2 つ目の A/D 変換器（AN4 = HOST SELECT） / 9: SWP30 の書き込みの待ち / 10: USB のコマンド（M37640 からの知らせ） / 11: 液晶の「native の持ち物」（6.188） / 12: 外字の「native の持ち物」（6.190）
 constexpr u32 STATE_VERSION_OLDEST = 2;
 
 } // namespace

@@ -104,6 +104,14 @@ the GUI and the plug-ins both find the ROMs.
 A spare MIDI-based path also exists, and dumps from both paths have been verified
 byte-identical.
 
+**Without touching the firmware:** shingo45endo's
+[mu-wave-romdumper](https://shingo45endo.github.io/mu-wave-romdumper/) reads the wave ROM from a web
+page over MIDI, using SysEx messages the stock firmware already answers, so nothing is written to the
+unit. It needs a MIDI interface (In and Out) and about 4 hours. It is a separate project and has not
+been run on hardware here, but the same messages return the wave ROM byte for byte from the stock
+firmware running in this emulator. See [doc/dump](doc/dump/README.en.md#without-changing-the-firmware)
+for how its files map onto the ones S-MU2000 reads.
+
 ## Getting Started
 
 See [doc/manual.en.md](doc/manual.en.md).
@@ -153,7 +161,7 @@ build/rec.exe    <number> <wav> <sec> [--send <number> <MIDI>]  Record the real 
 **To play it from an external sequencer such as Domino, see
 [doc/domino.md](doc/domino.md).** All you need is one virtual MIDI cable (loopMIDI).
 `gui.exe` lets you pick inputs and outputs **while running, from the screen** —
-press the panel's `MIDI IN A` jack or right-click anywhere in the window.
+press the panel's `MIDI IN A` jack, or right-click and choose Settings → MIDI.
 
 Inputs are **4 ports, A–D** (parts 1–16, 17–32, 33–48, 49–64). It starts in the same shape as
 the real hardware with HOST SELECT set to USB, so C and D — USB-only on the hardware — work too.
@@ -174,8 +182,8 @@ saved by `gui` and `live` on exit under `%LOCALAPPDATA%\S-MU2000\nvram\` and reu
 launch. Utility settings as well as values like the XG master volume persist
 (because the genuine firmware is written that way). Plug-ins (VST3 / CLAP / AU) only **read**
 this area: when inserted, they start from settings made in gui / live (changes made inside the
-plug-in stay in the DAW project). To restore factory state, start with `--factory`, right-click
-the `gui` window and choose factory reset, or just delete the files.
+plug-in stay in the DAW project). To restore factory state, start with `--factory`, open
+the panel's POWER menu and choose Factory reset, or just delete the files.
 
 Screen contents are described in [doc/gui.en.md](doc/gui.en.md). There are 3 faces.
 **The panel artwork can be fixed without redrawing** — positions and colors are factored out
@@ -235,6 +243,26 @@ write `usb=0` in `%LOCALAPPDATA%\S-MU2000\plugin.ini`.
 
 **macOS** (Apple silicon) can build VST3 and Audio Unit (AUv2, `aumu`).
 `make` builds the tools and both bundles. Details: [doc/porting-macos.md](doc/porting-macos.md).
+The release (Apple silicon and Intel) needs **macOS 11 Big Sur or later**. On older versions,
+such as 10.14 Mojave, the plug-ins and the app don't load (#206).
+
+## Standalone settings
+
+Open **Settings** from the toolbar, any quick menu, or `--settings`.
+General selects English or Japanese. Audio selects playback and recording devices,
+sample rate, buffer size, latency, output channels, resampler, volume, DC filtering,
+and peak limiting. Changes apply immediately; failed changes restore the previous
+stream. Device lists refresh automatically.
+
+Emulation contains C++ effects, firmware bypass, and MIDI-file lightening.
+Hover over each option for details. The existing WASAPI, CoreAudio, and ALSA
+backends are used; this adds no DAC or circuit simulation.
+
+Windows builds can also enable DirectSound and installed ASIO drivers with
+`make ASIO=1`, or CMake with `-DASIO=ON`. This adds a Driver selector and an
+ASIO control-panel button to Audio settings. Only this opt-in build needs CMake 3.18+ and downloads the ASIO
+SDK. The default build uses neither PortAudio nor the SDK. See
+[build notes](third_party/portaudio/S-MU2000.md) for details.
 
 ## Latency
 
@@ -354,6 +382,12 @@ The Windows exes are statically linked so they **don't depend on MSYS2 DLLs**
 
 The SH2 and MEG JITs cover both x86-64 and arm64. `midisend` and `rec` (tools for comparing
 against the hardware) are Windows-only. For the macOS build, see [doc/porting-macos.md](doc/porting-macos.md).
+
+## Translations
+
+The window, menu and tooltip texts are plain files under [`locale/`](locale/), one folder per language
+(English and Japanese so far). Adding or improving a language needs no programming, and you can try your
+texts in the program without building it: see [locale/README.md](locale/README.md).
 
 ## Origins and license
 

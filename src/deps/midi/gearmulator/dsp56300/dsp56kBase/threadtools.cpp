@@ -29,6 +29,7 @@
 namespace dsp56k
 {
 #ifdef _WIN32
+#ifdef _MSC_VER
 	constexpr DWORD MS_VC_EXCEPTION = 0x406D1388;
 
 #pragma pack(push,8)
@@ -43,8 +44,6 @@ namespace dsp56k
 
 	void SetThreadName( DWORD dwThreadID, const char* threadName)
 	{
-#ifdef _MSC_VER
-		// MSVC SEH is unavailable in MinGW; SetThreadDescription works below.
 		THREADNAME_INFO info;
 		info.dwType = 0x1000;
 		info.szName = threadName;
@@ -58,8 +57,8 @@ namespace dsp56k
 		__except(EXCEPTION_EXECUTE_HANDLER)
 		{
 		}
-#endif
 	}
+#endif
 
 	// SetThreadDescription is Win10 1607+. Load it dynamically so we stay compatible with Win7.
 	using SetThreadDescriptionFunc = HRESULT (WINAPI*)(HANDLE, PCWSTR);
@@ -77,7 +76,9 @@ namespace dsp56k
 	void ThreadTools::setCurrentThreadName(const std::string& _name)
 	{
 #ifdef _WIN32
+#ifdef _MSC_VER
 		SetThreadName(-1, _name.c_str());
+#endif
 
 		if (const auto setDesc = getSetThreadDescription())
 		{

@@ -163,7 +163,7 @@ elif host_machine.system() != 'windows'
   endif
 endif
 
-foreach smoke : ['decoder', 'atari_openmpt', 'new_replays', 'replayer_settings', 'shader_format', 'midi']
+foreach smoke : ['decoder', 'atari_openmpt', 'new_replays', 'futurecomposer', 'replayer_settings', 'shader_format', 'midi']
   smoke_exe = executable(smoke + '-smoke', 'test/' + smoke + '_smoke.cpp',
     include_directories: inc, link_with: [player, common],
     dependencies: [wavpack, openmpt, math, threads], link_args: link_flags)

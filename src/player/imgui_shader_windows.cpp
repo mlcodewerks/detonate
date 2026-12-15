@@ -33,7 +33,7 @@ namespace
     std::string text(const document &d) { return d.editor.GetSectionText({}, {d.editor.GetLineCount(), 0}); }
     void init(document &d, const std::string &source)
     {
-        d.editor.SetLanguage(TextEditor::Language::Glsl()); d.editor.SetTabSize(4);
+        d.editor.SetLanguage(TextEditor::LookupLanguage("GLSL")); d.editor.SetTabSize(4);
         d.editor.SetInsertSpacesOnTabs(true); d.editor.SetShowWhitespacesEnabled(false);
         d.editor.SetText(source); d.saved = text(d);
     }
@@ -241,7 +241,7 @@ namespace
 void shader_windows_init_font(float scale)
 {
     ImFontConfig config; config.SizePixels = 12 * scale;
-    font = ImGui::GetIO().Fonts->AddFontDefault(&config);
+    font = ImGui::GetIO().Fonts->AddFontDefaultBitmap(&config);
 }
 void shader_windows_toggle()
 {

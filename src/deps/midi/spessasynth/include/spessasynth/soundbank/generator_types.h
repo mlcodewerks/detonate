@@ -70,15 +70,40 @@ typedef enum {
 	SS_GEN_OVERRIDING_ROOT_KEY = 58,
 	SS_GEN_UNUSED5 = 59,
 	SS_GEN_END_OPER = 60,
-	/* Non-standard: used in sysex/dynamic modulators only, not saved to file */
-	SS_GEN_AMPLITUDE = 61, /* [-1000;1000] -> 1/10% gain offset */
-	SS_GEN_VIB_LFO_RATE = 62, /* [-1000;1000] -> Hz/100 rate offset */
-	SS_GEN_VIB_LFO_AMPLITUDE_DEPTH = 63, /* [0;1000] -> 1/10% amplitude depth */
+	/* SFe generators (SFe 4.0), matching upstream numbering. */
+	SS_GEN_FILTER_TYPE = 61, /* 0 lowpass, 1 highpass, 2 bandpass, 3 peak, 4 notch */
+	SS_GEN_MAX_FILTER_FC = 62, /* absolute cents cutoff ceiling; 13500 = none */
+	SS_GEN_FILTER_Q_OFFSET = 63, /* cB added to Q after initialFilterQ clamp; no gain reduction */
 	SS_GEN_VIB_LFO_TO_FILTER_FC = 64, /* like modLfoToFilterFc */
-	SS_GEN_MOD_LFO_RATE = 65, /* [-1000;1000] -> Hz/100 rate offset */
-	SS_GEN_MOD_LFO_AMPLITUDE_DEPTH = 66, /* [0;1000] -> 1/10% amplitude depth */
+	SS_GEN_VIB_LFO_TO_VOLUME = 65, /* like modLfoToVolume */
+	SS_GEN_MOD_LFO_TO_AMPLITUDE = 66, /* [-1000;1000] -> 1/10% linear amplitude */
+	SS_GEN_VIB_LFO_TO_AMPLITUDE = 67, /* [-1000;1000] -> 1/10% linear amplitude */
+	SS_GEN_FADE_MOD_LFO = 68, /* timecents, mod LFO depth ramps in; -32768 = no fade */
+	SS_GEN_FADE_VIB_LFO = 69, /* timecents, vibrato LFO depth ramps in */
+	SS_GEN_MOD_LFO_WAVEFORM = 70, /* 0 triangle, 1 saw, 2 sine, 3 square */
+	SS_GEN_VIB_LFO_WAVEFORM = 71,
+	SS_GEN_MOD_LFO_START_PHASE = 72, /* degrees added to start phase */
+	SS_GEN_VIB_LFO_START_PHASE = 73,
+	SS_GEN_MOD_ENV2_TO_PITCH = 74,
+	SS_GEN_MOD_ENV2_TO_FILTER_FC = 75,
+	SS_GEN_DELAY_MOD_ENV2 = 76,
+	SS_GEN_ATTACK_MOD_ENV2 = 77,
+	SS_GEN_HOLD_MOD_ENV2 = 78,
+	SS_GEN_DECAY_MOD_ENV2 = 79,
+	SS_GEN_SUSTAIN_MOD_ENV2 = 80,
+	SS_GEN_RELEASE_MOD_ENV2 = 81,
+	SS_GEN_KEYNUM_TO_MOD_ENV2_HOLD = 82,
+	SS_GEN_KEYNUM_TO_MOD_ENV2_DECAY = 83,
+	SS_GEN_DECAY2_VOL_ENV = 84, /* timecents, second decay segment */
+	SS_GEN_SUSTAIN2_VOL_ENV = 85, /* cB relative to sustain; 0 = no second decay */
+	SS_GEN_GAIN = 86, /* cB, positive = louder */
+	SS_GEN_DELAY_VOICE = 87, /* timecents, whole voice starts late; -32768 = none */
+	SS_GEN_IGNORE_NOTE_OFF = 88, /* 0 release on note off, 1 ignore */
+	SS_GEN_VARIATION_EFFECTS_SEND = 89, /* 0-1000, GS delay / XG variation */
+	SS_GEN_INSTRUMENT_MSB = 90, /* top 16 bits of preset instrument index */
+	SS_GEN_SAMPLE_ID_MSB = 91, /* top 16 bits of instrument sample index */
 
-	SS_GEN_COUNT = 67
+	SS_GEN_COUNT = 92
 } SS_GeneratorType;
 
 /** Default generator values (SF2 spec defaults). */

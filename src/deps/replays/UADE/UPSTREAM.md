@@ -1,7 +1,7 @@
 # UADE
 
-Vendored from [rePlayer's UADE backend](https://github.com/arnaud-neny/rePlayer/tree/8b0f10fd39846746a872cf3b42b25f495ac1a2a9/source/Replays/UADE),
-revision `8b0f10fd39846746a872cf3b42b25f495ac1a2a9`.
+Vendored from [rePlayer's UADE backend](https://github.com/arnaud-neny/rePlayer/tree/67be78cbe7fb50335de3c6a49516d323c55f6ed4/source/Replays/UADE),
+revision `67be78cbe7fb50335de3c6a49516d323c55f6ed4`.
 Upstream source notices, player binaries and license files are retained.
 See `uade/COPYING`, `uade/COPYING.GPL`, `uade/COPYING.LGPL`, `bencode/LICENSE`
 and `../REPLAYER-LICENSE`. Individual Amiga player/data licenses vary; the

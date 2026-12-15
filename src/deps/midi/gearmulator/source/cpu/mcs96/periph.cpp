@@ -360,7 +360,9 @@ bool Peripherals::arbitrate(Interrupt& out) const {
     out = {0x0000, false, false, u8(IrqSrc::Nmi)};
     return true;
   }
-  if (kb()) {
+  // Asked at every instruction boundary the machine stops at, and nearly always with nothing
+  // to report: leave before looking for the highest source.
+  if (kb() && (pending_high_ & (mask_high_ | 0x80)) != 0) {
     for (int source = 15; source >= 8; --source) {
       const u8 bit = u8(1u << (source - 8));
       const bool enabled = source == 15 || (mask_high_ & bit) != 0;
@@ -371,6 +373,7 @@ bool Peripherals::arbitrate(Interrupt& out) const {
     }
   }
   const u8 enabled_low = u8(pending_low_ & cpu_.regs().psw);
+  if (!enabled_low) return false;
   for (int source = 7; source >= 0; --source) {
     const u8 bit = u8(1u << source);
     if (enabled_low & bit) {
@@ -438,7 +441,7 @@ u8 Peripherals::read_port(unsigned port) const {
     return u8((port_input_[2] | 0x25) & (port_latch_[2] | multiplexed));
   }
   if (port == 2) return u8((port_latch_[2] & 0x21) | (port_input_[2] & 0x1E) | (port_input_[2] & port_latch_[2] & 0xC0));
-  return u8(port_input_[port] & port_latch_[port]);
+  return u8((port_input_[port] & port_latch_[port] & ~port_driven_[port]) | (port_input_[port] & port_driven_[port]));
 }
 
 void Peripherals::set_port_input(unsigned port, u8 value) {

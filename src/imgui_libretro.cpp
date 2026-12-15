@@ -267,8 +267,8 @@ bool ImGui_ImplLibretro_Init()
     ImGuiIO &io = ImGui::GetIO();
     io.BackendPlatformName = "imgui_impl_libretro";
     io.MouseDrawCursor = true;
-    io.GetClipboardTextFn = NULL;
-    io.SetClipboardTextFn = NULL;
+    ImGui::GetPlatformIO().Platform_GetClipboardTextFn = nullptr;
+    ImGui::GetPlatformIO().Platform_SetClipboardTextFn = nullptr;
     return true;
 }
 

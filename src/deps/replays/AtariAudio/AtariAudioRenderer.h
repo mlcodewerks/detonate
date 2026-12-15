@@ -1,12 +1,13 @@
 //----------------------------------------------------------
 //
-//	AtariAudio 1.26
+//	AtariAudio 1.31
 //	Small & accurate ATARI-ST audio emulation
 //	by Arnaud Carré aka Leonard/Oxygene (@leonard_coder)
 //
 //----------------------------------------------------------
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 class AtariAudioRenderer
 {
@@ -56,7 +57,7 @@ public:
 
 	// Initialize the music driver for a specific subsong (starts at 1 by convention, not 0).
 	// Must be called before any AudioRender call, even for single subsong files (.ym).
-	virtual bool	InitSubSong(int subSongId) = 0;
+	virtual bool	InitSubSong(int subSongId, bool predictibleYm2149State = false) = 0;
 
 	// Main audio rendering function.
 	// Renders the next "count" samples into "buffer" (mono, signed 16-bit samples).
@@ -110,3 +111,6 @@ protected:
 	uint32_t	m_innerSamplePos;
 	bool 		m_subsongInit;
 };
+
+void*	AtariAudioMalloc(size_t size);
+void 	AtariAudioFree(void* p);

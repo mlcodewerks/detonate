@@ -1,5 +1,6 @@
 #include "xsf_loader.h"
-#include "replays/LazyUSF/lazyusf2/usf/usf.h"
+#define N64EMU_USF_STATIC
+#include "replays/N64Emu/n64emu/src/usf/usf.h"
 namespace
 {
     struct usf_engine final : xsf_engine
@@ -17,15 +18,20 @@ namespace
                 usf_shutdown(state.data());
             state.resize(usf_get_state_size());
             usf_clear(state.data());
-            for (auto &s : file.sections)
+            bool uploaded = false;
+            for (const auto &s : file.sections)
             {
-                if (!s.exe.empty() || usf_upload_section(state.data(), s.reserved.data(), s.reserved.size()))
+                if (!s.exe.empty())
                     return false;
+                if (s.reserved.empty())
+                    continue;
+                if (usf_upload_section(state.data(), s.reserved.data(), s.reserved.size()))
+                    return false;
+                uploaded = true;
             }
-            usf_set_hle_audio(state.data(), 1);
             usf_set_compare(state.data(), file.tags.count("_enablecompare") != 0);
             usf_set_fifo_full(state.data(), file.tags.count("_enablefifofull") != 0);
-            return true;
+            return uploaded;
         }
         bool render(std::vector<float> &out) override
         {

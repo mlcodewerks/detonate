@@ -7,19 +7,27 @@
 #include <stdint.h>
 #if __has_include(<spessasynth_core/soundbank.h>)
 #include <spessasynth_core/chorus.h>
+#include <spessasynth_core/controller_matrix.h>
 #include <spessasynth_core/delay.h>
 #include <spessasynth_core/insertion.h>
 #include <spessasynth_core/midi_enums.h>
 #include <spessasynth_core/reverb.h>
 #include <spessasynth_core/soundbank.h>
+#include <spessasynth_core/xg_effect.h>
+#include <spessasynth_core/gs_equalizer.h>
 #else
 #include "../midi/midi_enums.h"
 #include "../soundbank/soundbank.h"
+#include "controller_matrix.h"
 #include "dsp/chorus.h"
 #include "dsp/delay.h"
+#include "dsp/gs_equalizer.h"
 #include "dsp/insertion.h"
 #include "dsp/reverb.h"
+#include "dsp/xg_effect.h"
 #endif
+
+#define SS_XG_INSERTION_COUNT 4
 
 #ifdef _MSC_VER
 #include "spessasynth_exports.h"
@@ -46,8 +54,15 @@ typedef enum {
 	SS_LOOP_NONE = 0,
 	SS_LOOP_LOOP = 1,
 	SS_LOOP_START_RELEASE = 2, /* unofficial polyphone 2.4 */
-	SS_LOOP_LOOP_RELEASE = 3 /* loop, then play to end on release */
+	SS_LOOP_LOOP_RELEASE = 3, /* loop, then play to end on release */
+	SS_LOOP_ALTERNATING = 4 /* ping-pong loop: forward to the turn point and back */
 } SS_SampleLoopingMode;
+
+/* The turn point of an oscillator without an alternating loop, above any sample
+ * index (upstream wavetable_oscillator.ts ALTERNATING_OFF). An alternating loop
+ * is played as a forward loop twice as long (minus the two turn points); every
+ * index above the turn reads its reflection, 2 * turn - index. */
+#define SS_ALTERNATING_OFF 0x3fffffff
 
 /* ── AudioSample (wavetable oscillator state) ────────────────────────────── */
 
@@ -59,6 +74,10 @@ typedef struct {
 	int root_key;
 	size_t loop_start;
 	size_t loop_end;
+	/* For mode 4, loop_end is virtual (doubled) and indices past turn (the
+	 * physical loop end minus one) read their reflection. SS_ALTERNATING_OFF
+	 * otherwise. */
+	int turn;
 	size_t end; /* last valid sample index */
 	SS_SampleLoopingMode looping_mode;
 	bool is_looping;
@@ -78,6 +97,7 @@ typedef struct {
 
 typedef struct {
 	int resonance_cb;
+	int type; /* SFe filter type: 0 lowpass, 1 highpass, 2 bandpass, 3 peak, 4 notch */
 	double current_initial_fc; /* current smoothed cutoff, abs cents */
 	double last_target_cutoff;
 	double a0, a1, a2, a3, a4; /* biquad coefficients */
@@ -85,13 +105,18 @@ typedef struct {
 	double y1, y2; /* output history */
 	bool initialized;
 	double max_cutoff; /* Hz: sample_rate * 0.45 */
+	double smoothing_step; /* cents per block: 300 * 44100 / sample_rate */
 	uint32_t sample_rate;
 } SS_LowpassFilter;
 
 void SPESSASYNTH_EXPORTS ss_lowpass_filter_init(SS_LowpassFilter *f, uint32_t sample_rate);
+/* Gates the samples in buffer by the ramping gain and adds the gated audio to
+ * accum, so a voice can be summed into a channel's mono voice-send group.
+ * Upstream 4.4 keeps the whole voice chain in float64: the interpolated sample
+ * is never rounded to float32 before the filter and gain. */
 void SPESSASYNTH_EXPORTS ss_lowpass_filter_apply(SS_LowpassFilter *f,
                                                  const int16_t *modulated_generators,
-                                                 float *buffer, int count,
+                                                 const double *buffer, double *accum, int count,
                                                  double fc_excursion, double smoothing,
                                                  double gain, double gain_inc);
 
@@ -102,7 +127,8 @@ typedef enum {
 	SS_VOLENV_ATTACK = 1,
 	SS_VOLENV_HOLD = 2,
 	SS_VOLENV_DECAY = 3,
-	SS_VOLENV_SUSTAIN = 4
+	SS_VOLENV_DECAY2 = 4, /* SFe second decay, between decay and sustain */
+	SS_VOLENV_SUSTAIN = 5
 } SS_VolumeEnvelopeState;
 
 typedef struct {
@@ -116,14 +142,18 @@ typedef struct {
 	uint64_t release_start_time_samples;
 	uint64_t attack_duration;
 	uint64_t decay_duration;
+	uint64_t decay2_duration;
 	uint64_t release_duration;
 	double sustain_cb;
+	double sustain2_cb; /* SFe: level the second decay ends on (= sustain_cb without decay2) */
 	uint64_t delay_end;
 	uint64_t attack_end;
 	uint64_t hold_end;
 	uint64_t decay_end;
+	uint64_t decay2_end;
 	bool entered_release;
 	bool can_end_on_silent_sustain;
+	bool starts_at_peak; /* no delay/attack: first block starts at peak, not silence */
 } SS_VolumeEnvelope;
 
 /* ── Modulation envelope ─────────────────────────────────────────────────── */
@@ -144,6 +174,23 @@ typedef struct {
 	bool entered_release;
 } SS_ModulationEnvelope;
 
+/* The generator indices one modulation envelope reads. Upstream shares one
+ * ModulationEnvelope class between the SF2 modEnv and the SFe modEnv2 via an
+ * index table; this mirrors that design so the envelope code stays singular. */
+typedef struct {
+	uint8_t delay;
+	uint8_t attack;
+	uint8_t hold;
+	uint8_t decay;
+	uint8_t sustain;
+	uint8_t release;
+	uint8_t key_num_to_hold;
+	uint8_t key_num_to_decay;
+} SS_ModulationEnvelopeGens;
+
+extern const SS_ModulationEnvelopeGens SPESSASYNTH_EXPORTS SS_MOD_ENV_GENERATORS;
+extern const SS_ModulationEnvelopeGens SPESSASYNTH_EXPORTS SS_MOD_ENV_2_GENERATORS;
+
 /* ── Per-key drum parameters (XG / GS) ───────────────────────────────────── */
 
 typedef struct {
@@ -151,8 +198,8 @@ typedef struct {
 	double gain; /* gain multiplier (default 1) */
 	uint8_t exclusive_class; /* exclusive class override (default 0 = off) */
 	uint8_t pan; /* pan 1-127 (64=center, 0=random), default 64 */
-	uint8_t filter_cutoff; /* filter cutoff frequency, default 64 */
-	uint8_t filter_resonance; /* filter resonance, default 0 */
+	int16_t filter_cutoff; /* GS drum filter cutoff NRPN 0x14; -1 = unset, use channel CC74 */
+	int16_t filter_resonance; /* GS drum filter resonance NRPN 0x15; -1 = unset, use channel CC71 */
 	double reverb_gain; /* reverb send multiplier (default 0) */
 	double chorus_gain; /* chorus send multiplier (default 1) */
 	double delay_gain; /* delay send multiplier (default 1) */
@@ -160,28 +207,36 @@ typedef struct {
 	bool rx_note_off; /* receive note off, fast-kill on off (default false) */
 } SS_DrumParameters;
 
-/* ── Dynamic Modulator System ────────────────────────────────────────────── */
+/* ── GS user drum sets (programs 64/65) ──────────────────────────────────── */
+
+/* One key of a user drum set: a binding to a source kit/key plus drum params.
+ * Port of upstream UserDrumSetParameter. Pitch coarse is in semitones relative
+ * to 60 (SysEx data - 60); the program-change commit converts it to cents. */
+typedef struct {
+	uint8_t source_drum_set; /* source kit bank LSB (default 2 = SC-88 map) */
+	uint8_t program; /* source kit program (default 0) */
+	uint8_t source_note; /* source key within that kit (default = this key) */
+	int pitch_coarse; /* semitones, data - 60 (default 0) */
+	int pitch_fine; /* cents (default 0) */
+	uint8_t level; /* 0-127 (default 120) */
+	uint8_t assign_group; /* exclusive class (default 0) */
+	uint8_t pan; /* 0-127 (default 64) */
+	uint8_t reverb_send; /* 0-127 */
+	uint8_t chorus_send; /* 0-127 (default 0) */
+	uint8_t variation_send; /* 0-127 (default 0) */
+	bool rx_note_on; /* default true */
+	bool rx_note_off; /* default false */
+} SS_UserDrumKey;
 
 typedef struct {
-	SS_Modulator modulator;
-	uint16_t source;
-	uint16_t destination;
-	bool is_bipolar;
-	bool is_negative;
-} SS_DynamicModulatorSystem_Modulator;
+	SS_UserDrumKey keys[128];
+} SS_UserDrumSet;
 
-typedef struct {
-	SS_DynamicModulatorSystem_Modulator *modulators;
-	size_t modulator_count;
-	size_t modulators_allocated;
-	bool is_active;
-} SS_DynamicModulatorSystem;
+#define SS_GS_USER_DRUM_1 64
+#define SS_GS_USER_DRUM_2 65
+#define SS_USER_DRUM_SET_COUNT 2
 
-void SPESSASYNTH_EXPORTS ss_dynamic_modulator_system_init(SS_DynamicModulatorSystem *dms);
-void SPESSASYNTH_EXPORTS ss_dynamic_modulator_system_free(SS_DynamicModulatorSystem *dms);
-void SPESSASYNTH_EXPORTS ss_dynamic_modulator_system_setup_receiver(SS_DynamicModulatorSystem *dms,
-                                                                    uint8_t addr3, uint8_t data,
-                                                                    uint16_t source, bool is_bipolar);
+void ss_user_drum_set_reset(SS_UserDrumSet *s);
 
 /* ── Voice ───────────────────────────────────────────────────────────────── */
 
@@ -192,6 +247,7 @@ typedef struct SS_Voice {
 	SS_LowpassFilter filter;
 	SS_VolumeEnvelope volume_env;
 	SS_ModulationEnvelope modulation_env;
+	SS_ModulationEnvelope mod_env2; /* SFe second modulation envelope */
 
 	const SS_BasicPreset *preset; /* non-owning */
 
@@ -230,11 +286,13 @@ typedef struct SS_Voice {
 	int portamento_from_key; /* -1 = off */
 	double portamento_duration;
 
-	/* LFO triangle-wave phase accumulators [0,1), initialized to 0.25 */
+	/* LFO phase accumulators [0,1), initialized to 0.25 */
 	double vib_lfo_start_time;
 	double mod_lfo_start_time;
 	double vib_lfo_phase;
 	double mod_lfo_phase;
+	double vib_lfo_fade; /* depth fade-in seconds, 0 = none (SFe) */
+	double mod_lfo_fade;
 
 	int exclusive_class;
 
@@ -276,8 +334,7 @@ SS_Voice SPESSASYNTH_EXPORTS *ss_voice_create(struct SS_Processor *proc,
                                               int midi_note, int velocity,
                                               double current_time, int target_key, int sound_bank_key,
                                               const int16_t *generators,
-                                              const SS_Modulator *modulators, size_t mod_count,
-                                              const SS_DynamicModulatorSystem *dms);
+                                              const SS_Modulator *modulators, size_t mod_count);
 /*SS_Voice SPESSASYNTH_EXPORTS *ss_voice_copy(const SS_Voice *src, double current_time, int sound_bank_key);*/
 
 /* Returns a finished voice to the processor's pool for later reuse.
@@ -349,10 +406,37 @@ typedef struct {
 	double delay_gain; /* 0..n, 1 == 100% delay */
 	bool delay_lock; /* prevent MIDI edits of the delay */
 	bool insertion_effect_lock; /* prevent MIDI edits of the insertion EFX */
+	bool equalizer_lock; /* prevent MIDI edits of the GS equalizer */
 	bool drum_lock; /* prevent MIDI edits of the drum parameters */
+	/* Upstream keeps a second lock here: drum_lock guards the per-key drum
+	 * parameters of a part, user_drum_lock guards the GS user kit bindings
+	 * (SysEx 0x21), the commit that copies them into a part, and the reset of
+	 * the kits themselves. */
+	bool user_drum_lock;
+	/* Upstream gates the XG reverb/chorus/variation blocks and the four EFFECT
+	 * 2 units with four flags separate from the GS ones above: locking the GS
+	 * reverb macro does not lock the XG reverb block, and vice versa. */
+	bool xg_reverb_lock;
+	bool xg_chorus_lock;
+	bool xg_variation_lock;
+	bool xg_insertion_lock;
+
+	/* Upstream's XG variation bus has its own gain, separate from the GS
+	 * delay_gain above: in XG mode a part's variation send is scaled by this,
+	 * in every other mode by delay_gain. */
+	double xg_variation_gain; /* 0..n, 1 == 100% variation */
 
 	bool black_midi_mode; /* force note killing instead of releasing */
 	int device_id; /* SysEx device ID, -1 accepts all */
+	/* Some synths (most notably Microsoft GS Wavetable Synth) treat the coarse
+	 * tune RPN as a semitone pitch change rather than a true key shift; when
+	 * this is set, the MIDI key shift layers move the pitch instead of the
+	 * keyboard mapping. */
+	bool pitch_based_key_shift;
+	/* The custom NRPN vibrato (rate/depth/delay) with its own oscillator, off
+	 * by default so songs that use those NRPNs as controller aliases render
+	 * unchanged. */
+	bool custom_vibrato;
 
 	/* Shared with channel: summed into the channel current_* aggregates. */
 	double gain; /* master gain, 1 == 100% */
@@ -384,6 +468,10 @@ typedef struct {
 	bool preset_lock; /* prevent program changes on this channel */
 	bool is_muted; /* whether the channel is muted */
 
+	/* The MIDI system in effect when preset_lock was set: channel system checks
+	 * keep using this while locked, not the live global system. */
+	SS_MIDISystem locked_system;
+
 	/* Shared with the synth: summed into the channel current_* aggregates. */
 	double gain; /* channel gain, 1 == 100% */
 	double pan; /* channel pan, -1 left .. 1 right */
@@ -394,6 +482,34 @@ typedef struct {
 	int8_t nrpn_param_lock; /* tri-state, SS_PARAM_UNSET = inherit */
 	int8_t monophonic_retrigger; /* tri-state, SS_PARAM_UNSET = inherit */
 } SS_ChannelSystemParameter;
+
+/* Drum map identity, matching upstream sysex_data.ts. A part belongs to the
+ * drum setup whose number it carries: GS drum parameter SysEx targets map
+ * (kit>>4)+1, XG drum setup targets (setup>>4)+2, so the default map written
+ * at reset decides which SysEx edits a part accepts at all. */
+#define SS_MELODIC_MAP 0
+#define SS_DEFAULT_GS_DRUM_MAP 1
+#define SS_DEFAULT_XG_DRUM_MAP 2
+
+/* BankSelectHacks.ts: XG and GM2 select drums with the bank number alone, so
+ * the mode decides which bank number means "drums" and which one is the
+ * neutral default.  126 (XG SFX) is not a drum bank, but it does select a
+ * drum kit; GM2 accepts the GS drum bank 120 too (SFe 4.0, section 11.2.2). */
+static inline bool ss_midi_system_is_xg_family(SS_MIDISystem system) {
+	return system == SS_SYSTEM_XG || system == SS_SYSTEM_GM2;
+}
+
+static inline bool ss_bank_selects_xg_drum_kit(unsigned int bank_msb) {
+	return bank_msb == 120 || bank_msb == 126 || bank_msb == 127;
+}
+
+static inline unsigned int ss_drum_bank_for_system(SS_MIDISystem system) {
+	return system == SS_SYSTEM_GM2 ? 120 : 127;
+}
+
+static inline unsigned int ss_default_bank_for_system(SS_MIDISystem system) {
+	return system == SS_SYSTEM_GM2 ? 121 : 0;
+}
 
 /**
  * Per-channel MIDI parameters. These are set by MIDI messages.
@@ -411,6 +527,7 @@ typedef struct {
 	bool random_pan; /* random panning for every note */
 	int assign_mode; /* voice assignment mode (0=Single, 2=FullMulti) */
 	bool efx_assign; /* route voices through the insertion EFX */
+	bool eq_enabled; /* this part passes through the GS system equalizer */
 	uint8_t cc1; /* CC1 for the GS controller matrix (default 0x10) */
 	uint8_t cc2; /* CC2 for the GS controller matrix (default 0x11) */
 	uint8_t drum_map; /* GS drum map for SysEx tracking */
@@ -418,6 +535,10 @@ typedef struct {
 	 * shifted by (offset - 64) * 2.  Both default to 64, which is unity. */
 	uint8_t velocity_sense_depth;
 	uint8_t velocity_sense_offset;
+	/* XG part parameters. */
+	uint8_t dry_level; /* XG dry level (default 127), used when variation is system */
+	bool xg_insertion_assigned; /* this part routes through an XG insertion unit */
+	int xg_insertion_number; /* XG insertion unit index (-1 none) */
 } SS_ChannelMIDIParameter;
 
 /* Selector enums for the parameter setter functions. */
@@ -435,6 +556,11 @@ typedef enum {
 	SS_GLOBAL_SYS_DELAY_LOCK,
 	SS_GLOBAL_SYS_INSERTION_EFFECT_LOCK,
 	SS_GLOBAL_SYS_DRUM_LOCK,
+	SS_GLOBAL_SYS_USER_DRUM_LOCK,
+	SS_GLOBAL_SYS_XG_REVERB_LOCK,
+	SS_GLOBAL_SYS_XG_CHORUS_LOCK,
+	SS_GLOBAL_SYS_XG_VARIATION_LOCK,
+	SS_GLOBAL_SYS_XG_INSERTION_LOCK,
 	SS_GLOBAL_SYS_BLACK_MIDI_MODE,
 	SS_GLOBAL_SYS_DEVICE_ID,
 	SS_GLOBAL_SYS_GAIN,
@@ -443,7 +569,11 @@ typedef enum {
 	SS_GLOBAL_SYS_FINE_TUNE,
 	SS_GLOBAL_SYS_INTERPOLATION_TYPE,
 	SS_GLOBAL_SYS_NRPN_PARAM_LOCK,
-	SS_GLOBAL_SYS_MONOPHONIC_RETRIGGER
+	SS_GLOBAL_SYS_MONOPHONIC_RETRIGGER,
+	SS_GLOBAL_SYS_EQUALIZER_LOCK,
+	SS_GLOBAL_SYS_XG_VARIATION_GAIN,
+	SS_GLOBAL_SYS_PITCH_BASED_KEY_SHIFT,
+	SS_GLOBAL_SYS_CUSTOM_VIBRATO
 } SS_GlobalSystemParameterType;
 
 typedef enum {
@@ -478,8 +608,21 @@ typedef enum {
 	SS_CHANNEL_MIDI_CC2,
 	SS_CHANNEL_MIDI_DRUM_MAP,
 	SS_CHANNEL_MIDI_VELOCITY_SENSE_DEPTH,
-	SS_CHANNEL_MIDI_VELOCITY_SENSE_OFFSET
+	SS_CHANNEL_MIDI_VELOCITY_SENSE_OFFSET,
+	SS_CHANNEL_MIDI_EQ_ENABLED
 } SS_ChannelMIDIParameterType;
+
+/* The custom NRPN vibrato of a part (upstream CustomChannelVibrato): a sine on
+ * the voice pitch, owned by the channel rather than the preset, and only read
+ * when the custom_vibrato system parameter is set. The first of the three
+ * NRPN writes arms a default set, a system reset clears it. */
+typedef struct {
+	double rate; /* Hz */
+	double depth; /* cents */
+	double delay; /* seconds after the note starts */
+} SS_ChannelVibrato;
+
+#define SS_MAX_SOUND_CHUNK 128
 
 typedef struct SS_MIDIChannel {
 	int16_t midi_controllers[SS_MIDI_CONTROLLER_COUNT];
@@ -488,7 +631,9 @@ typedef struct SS_MIDIChannel {
 
 	bool last_parameter_is_registered;
 
-	SS_DynamicModulatorSystem dms;
+	SS_ControllerMatrix matrix;
+
+	SS_ChannelVibrato custom_vibrato;
 
 	int8_t channel_octave_tuning[128];
 	double channel_tuning_cents;
@@ -497,6 +642,16 @@ typedef struct SS_MIDIChannel {
 	int16_t generator_overrides[SS_GEN_COUNT];
 	bool generator_overrides_enabled;
 
+	/* Upstream keeps two independent drum states per part and they are *not*
+	 * interchangeable:
+	 * patch_is_gm_gs_drum is the MIDI request (patch.isGMGSDrum) -- which rung
+	 * of the preset-selection ladder to take, and what turns a GS part into a
+	 * drum part at all.
+	 * drum_channel is what the resolved preset actually is (_drumChannel) --
+	 * the note-on drum path, voice steal priority and key shift suppression.
+	 * Collapsing them makes a part that went melodic keep re-coercing its bank
+	 * to the drum bank on every later program change (xg_part_mode_drum_test). */
+	bool patch_is_gm_gs_drum;
 	bool drum_channel;
 
 	/**
@@ -524,6 +679,7 @@ typedef struct SS_MIDIChannel {
 
 	bool per_note_pitch; /* true when MIDI 2.0 per-note pitch wheel is active */
 	int16_t pitch_wheels[128]; /* per-note pitch wheel values (0..16383, 8192 = center) */
+	uint8_t poly_pressures[128]; /* per-key poly pressure (0..127), for the matrix */
 
 	/* The last pressed note on this channel.
 	 * -1 means none.
@@ -563,6 +719,12 @@ typedef struct SS_MIDIChannel {
 
 	int channel_number;
 	struct SS_Processor *synth; /* non-owning back-pointer */
+
+	/* Stereo mix bus, float64 like upstream's outputLeft/outputRight: voice
+	 * groups pan into it, and the processor takes a single float32 rounding
+	 * per write when it mixes the bus into the destination buffers. */
+	double output_left[SS_MAX_SOUND_CHUNK];
+	double output_right[SS_MAX_SOUND_CHUNK];
 } SS_MIDIChannel;
 
 SS_MIDIChannel SPESSASYNTH_EXPORTS *ss_channel_new(int channel_number, struct SS_Processor *synth);
@@ -571,7 +733,7 @@ void SPESSASYNTH_EXPORTS ss_channel_free(SS_MIDIChannel *ch);
 extern const int16_t SPESSASYNTH_EXPORTS ss_default_controller_values[128];
 
 /** The controllers RP-15 resets, shared with the sequencer's seek. */
-#define SS_RP15_RESET_CC_COUNT 8
+#define SS_RP15_RESET_CC_COUNT 12
 extern const uint8_t SPESSASYNTH_EXPORTS ss_rp15_reset_cc_nums[SS_RP15_RESET_CC_COUNT];
 
 void SPESSASYNTH_EXPORTS ss_channel_note_on(SS_MIDIChannel *ch, int note, int vel, double time);
@@ -588,7 +750,17 @@ void SPESSASYNTH_EXPORTS ss_channel_all_notes_off(SS_MIDIChannel *ch, double tim
 void SPESSASYNTH_EXPORTS ss_channel_all_sound_off(SS_MIDIChannel *ch);
 void SPESSASYNTH_EXPORTS ss_channel_controller(SS_MIDIChannel *ch, int cc, int val, double time);
 void SPESSASYNTH_EXPORTS ss_channel_program_change(SS_MIDIChannel *ch, int program);
+
+/* Upstream's setDrumFlag / setDrums / setPartMode.  The audible drum state and
+ * the MIDI drum request are separate (see SS_MIDIChannel), and only these
+ * entry points keep them consistent, so nothing else may write the flags. */
+void SPESSASYNTH_EXPORTS ss_channel_set_drum_flag(SS_MIDIChannel *ch, bool is_drum);
+bool SPESSASYNTH_EXPORTS ss_channel_refuses_melodic_part(const SS_MIDIChannel *ch);
+void SPESSASYNTH_EXPORTS ss_channel_set_drums(SS_MIDIChannel *ch, bool is_drum);
+void SPESSASYNTH_EXPORTS ss_channel_set_part_mode(SS_MIDIChannel *ch, int value);
 void SPESSASYNTH_EXPORTS ss_channel_pitch_wheel(SS_MIDIChannel *ch, int value, int midi_note, double time);
+/* Recompute the controller matrix outputs from the channel's current state. */
+void SPESSASYNTH_EXPORTS ss_channel_recompute_matrix(SS_MIDIChannel *ch);
 void SPESSASYNTH_EXPORTS ss_channel_reset(SS_MIDIChannel *ch);
 
 /* ── Channel parameters ──────────────────────────────────────────────────── */
@@ -618,16 +790,17 @@ void SPESSASYNTH_EXPORTS ss_channel_set_midi_parameter(SS_MIDIChannel *ch,
 void SPESSASYNTH_EXPORTS ss_channel_update_internal_params(SS_MIDIChannel *ch);
 
 /**
- * Render all voices in this channel into output buffers.
- * out_left/out_right/reverb_left/reverb_right/chorus_left/chorus_right are float
- * buffers of length sample_count.  They are mixed into (not cleared).
+ * Render all voices in this channel into the channel's float64 mix bus
+ * (output_left/output_right, cleared here) and accumulate the per-voice
+ * effect sends into the given float64 send buffers (NULL to skip).
+ * Upstream 4.4 keeps this whole stage in double; the single float32 rounding
+ * happens when the processor later mixes the bus into a destination buffer.
  */
 void SPESSASYNTH_EXPORTS ss_channel_render(SS_MIDIChannel *ch,
                                            double time_now,
-                                           float *out_left, float *out_right,
-                                           float *reverb,
-                                           float *chorus,
-                                           float *delay,
+                                           double *reverb,
+                                           double *chorus,
+                                           double *delay,
                                            uint32_t sample_count);
 
 /* ── Synth processor options ─────────────────────────────────────────────── */
@@ -656,10 +829,9 @@ typedef enum {
 	SS_EVENT_PITCH_WHEEL = 2,
 	SS_EVENT_CONTROLLER_CHANGE = 3,
 	SS_EVENT_PROGRAM_CHANGE = 4,
-	SS_EVENT_DRUM_CHANGE = 5,
-	SS_EVENT_PRESET_LIST_CHANGE = 6,
-	SS_EVENT_STOP_ALL = 7,
-	SS_EVENT_SYSEX = 8
+	SS_EVENT_PRESET_LIST_CHANGE = 5,
+	SS_EVENT_STOP_ALL = 6,
+	SS_EVENT_SYSEX = 7
 } SS_SynthEventType;
 
 typedef struct {
@@ -680,7 +852,20 @@ typedef struct {
 
 /* ── Processor (synthesis engine) ────────────────────────────────────────── */
 
-#define SS_MAX_SOUND_CHUNK 128
+/* A mono sum of the voices of one channel that share the pan and the effect
+ * send levels (upstream's VoiceSendBuffer, since 4.4.0).  The voices of a
+ * group are panned and sent once per block as a single sum, instead of every
+ * voice being panned into the output on its own.
+ * The send levels are relative to the group, which already carries the voice
+ * output gain: mono bus level for GS, stereo send level for XG. */
+#define SS_MAX_VOICE_SEND_GROUPS 16
+typedef struct {
+	double samples[SS_MAX_SOUND_CHUNK];
+	int pan_index;
+	double reverb;
+	double chorus;
+	double variation;
+} SS_VoiceSendGroup;
 
 /* Registered bank group: one string ID → one SS_FilteredBanks (which
  * may internally contain many filtered banks, as produced by an sflist). */
@@ -720,15 +905,63 @@ typedef struct SS_Processor {
 	SS_Reverb *reverb;
 	SS_Chorus *chorus;
 	SS_Delay *delay;
+	SS_GSEqualizer *equalizer; /* GS system equalizer (owned) */
 	SS_InsertionProcessor *insertion; /* active insertion effect processor (owned) */
+	/* EFX CONTROL SOURCE 1/2 and their depths (GS SysEx a3 0x1b-0x1e), plus the
+	 * last signed value each source held.  Upstream keeps these on the insertion
+	 * block, not the type, so an EFX type change keeps them and re-applies their
+	 * offsets to the new type; a depth change only takes effect on the next
+	 * matching controller. */
+	uint8_t efx_control_source1, efx_control_depth1;
+	uint8_t efx_control_source2, efx_control_depth2;
+	int8_t efx_control_value1, efx_control_value2;
 
 	float reverb_buffer[SS_MAX_SOUND_CHUNK];
 	float chorus_buffer[SS_MAX_SOUND_CHUNK];
 	float delay_buffer[SS_MAX_SOUND_CHUNK];
+	/* Voice-send accumulators, float64 like upstream's gsReverbSend /
+	 * xgReverbSendL: per-group adds stay exact and move into the float32
+	 * effect input buffers (upstream's moveSends) at the end of the block,
+	 * so each sample is rounded to float32 exactly once. */
+	double gs_reverb_send[SS_MAX_SOUND_CHUNK];
+	double gs_chorus_send[SS_MAX_SOUND_CHUNK];
+	double gs_delay_send[SS_MAX_SOUND_CHUNK];
 	float insertion_left[SS_MAX_SOUND_CHUNK]; /* per-block insertion input accumulation buffer */
 	float insertion_right[SS_MAX_SOUND_CHUNK];
+	float equalizer_left[SS_MAX_SOUND_CHUNK]; /* per-block equalizer input accumulation buffer */
+	float equalizer_right[SS_MAX_SOUND_CHUNK];
 
-	float mix_buffer[SS_MAX_SOUND_CHUNK];
+	/* XG effects: a separate stereo chain (reverb/chorus/variation + 4
+	 * insertion units), unlike the GS mono chain above. Owned, allocated at
+	 * creation. The variation block doubles as an insertion when its
+	 * connection is insertion. */
+	SS_XGEffectBlock *xg_reverb;
+	SS_XGEffectBlock *xg_chorus;
+	SS_XGEffectBlock *xg_variation;
+	SS_XGEffectBlock *xg_insertion[SS_XG_INSERTION_COUNT];
+	float xg_reverb_input_l[SS_MAX_SOUND_CHUNK];
+	float xg_reverb_input_r[SS_MAX_SOUND_CHUNK];
+	float xg_chorus_input_l[SS_MAX_SOUND_CHUNK];
+	float xg_chorus_input_r[SS_MAX_SOUND_CHUNK];
+	float xg_variation_input_l[SS_MAX_SOUND_CHUNK];
+	float xg_variation_input_r[SS_MAX_SOUND_CHUNK];
+	double xg_reverb_send_l[SS_MAX_SOUND_CHUNK];
+	double xg_reverb_send_r[SS_MAX_SOUND_CHUNK];
+	double xg_chorus_send_l[SS_MAX_SOUND_CHUNK];
+	double xg_chorus_send_r[SS_MAX_SOUND_CHUNK];
+	double xg_variation_send_l[SS_MAX_SOUND_CHUNK];
+	double xg_variation_send_r[SS_MAX_SOUND_CHUNK];
+	bool xg_variation_insertion; /* variation connection: true insertion, false system */
+
+	double mix_buffer[SS_MAX_SOUND_CHUNK];
+
+	/* Voice-send groups for the channel that is rendering: reused per channel,
+	 * each one emptied when it is mixed, so they are all silent between
+	 * channels. shared_voice_group takes the voices that do not fit into the
+	 * group list and is mixed as soon as such a voice renders. */
+	SS_VoiceSendGroup voice_groups[SS_MAX_VOICE_SEND_GROUPS];
+	SS_VoiceSendGroup shared_voice_group;
+	int voice_group_count;
 
 	float interleave_left[SS_MAX_SOUND_CHUNK];
 	float interleave_right[SS_MAX_SOUND_CHUNK];
@@ -740,6 +973,25 @@ typedef struct SS_Processor {
 	SS_GlobalSystemParameter system_params;
 	SS_GlobalMIDIParameter midi_params;
 	SS_TuningEntry **tunings; /* [128][128] MTS tuning grid, or NULL */
+	SS_UserDrumSet user_drum_sets[SS_USER_DRUM_SET_COUNT]; /* GS user drum kits */
+	/* The kits are presets in their own right, like upstream's UserDrumSet:
+	 * resolution hands one to a part when a GS drum request at program 64/65
+	 * is not answered by a drum preset at that same program.  They carry no
+	 * zones -- the sound behind each key comes from its binding, resolved at
+	 * note-on.  Upstream additionally lists the kits in its preset list when no
+	 * bank kit occupies their MIDI address; the C port has no preset-list API,
+	 * so that half has nothing to report. */
+	SS_BasicPreset user_drum_presets[SS_USER_DRUM_SET_COUNT];
+	/* Voice data cache for user kits, mirroring upstream's cachedVoices for
+	 * UserDrumSet: a kit key's sample resolution is computed at first use and
+	 * stays audible until the kit is *committed* -- a program change to the
+	 * kit purges this cache and copies the current bindings into the part's
+	 * live drum parameters.  DT1 user drum writes alone change the bindings
+	 * but stay inaudible until that commit (the gs_user_drum_set_test checks
+	 * exactly this).  Keyed [kit][key][velocity]; NULL = not resolved yet.
+	 * Silent resolutions cache a non-NULL entry with count 0. */
+	SS_SynthesisData *user_drum_voice_cache[SS_USER_DRUM_SET_COUNT][128][128];
+	uint16_t user_drum_voice_cache_count[SS_USER_DRUM_SET_COUNT][128][128];
 	double pan_left, pan_right;
 	double volume_envelope_smoothing_factor;
 	double filter_smoothing_factor;
@@ -770,6 +1022,21 @@ typedef struct SS_Processor {
 	 * since upstream's generator runs unbroken for the life of the engine. */
 	uint32_t random_state;
 } SS_Processor;
+
+/**
+ * Upstream's `preset instanceof UserDrumSet`.  The kits are processor-owned,
+ * so membership in that array is the identity test: it says the part plays the
+ * kit's per-key bindings rather than a preset's own zones.  Returns the kit
+ * index, or -1 for any other preset.
+ */
+static inline int ss_preset_user_drum_set(const SS_Processor *proc,
+                                          const SS_BasicPreset *preset) {
+	if(!proc || !preset) return -1;
+	if(preset < proc->user_drum_presets ||
+	   preset >= proc->user_drum_presets + SS_USER_DRUM_SET_COUNT)
+		return -1;
+	return (int)(preset - proc->user_drum_presets);
+}
 
 /**
  * The processor is not really thread safe. Either the event functions, or the render
@@ -883,6 +1150,19 @@ void SPESSASYNTH_EXPORTS ss_processor_sysex(SS_Processor *proc, const uint8_t *d
  *  channel assignments.  Call after changing a delay send or an EFX
  *  assignment; the reset does it too. */
 void SPESSASYNTH_EXPORTS ss_processor_update_active_effects(SS_Processor *proc);
+
+/* GS EFX control sources (upstream's GSInsertionBlock state).  Their defaults
+ * go back with the insertion block; the offsets they produce go to whichever
+ * type is running, which an EFX type change has to re-apply. */
+void SPESSASYNTH_EXPORTS ss_processor_reset_efx_control(SS_Processor *proc);
+void SPESSASYNTH_EXPORTS ss_processor_apply_efx_control(SS_Processor *proc);
+
+/**
+ * Resets every channel under the given MIDI system, which is applied before
+ * the channels are reset so each one adopts that system's default drum map
+ * and bank. ss_processor_system_reset uses the GS default.
+ */
+void SPESSASYNTH_EXPORTS ss_processor_system_reset_to(SS_Processor *proc, SS_MIDISystem system);
 
 void SPESSASYNTH_EXPORTS ss_processor_system_reset(SS_Processor *proc);
 

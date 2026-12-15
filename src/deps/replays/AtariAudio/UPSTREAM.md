@@ -1,8 +1,8 @@
 # AtariAudio
 
-Vendored AtariAudio 1.26 from arnaud-neny/rePlayer revision
-`8b0f10fd39846746a872cf3b42b25f495ac1a2a9`, directory
-[source/Replays/SNDHPlayer/AtariAudio](https://github.com/arnaud-neny/rePlayer/tree/8b0f10fd39846746a872cf3b42b25f495ac1a2a9/source/Replays/SNDHPlayer/AtariAudio).
+Vendored AtariAudio 1.31 from arnaud-neny/rePlayer revision
+`67be78cbe7fb50335de3c6a49516d323c55f6ed4`, directory
+[source/Replays/SNDHPlayer/AtariAudio](https://github.com/arnaud-neny/rePlayer/tree/67be78cbe7fb50335de3c6a49516d323c55f6ed4/source/Replays/SNDHPlayer/AtariAudio).
 Original attribution and embedded Musashi / depacker license notices are retained;
 see also [../REPLAYER-LICENSE](../REPLAYER-LICENSE). No rePlayer frontend or DSP is built.
 
@@ -21,7 +21,7 @@ Local changes:
 - Correct SNDH `!#SN` tag advancement and unsigned short branch offsets.
 - Decode YM3b loop position as big endian and exclude it from the score length.
 - Reset oscillator/noise state, effects, tracker voices and MIX playback state
-  deterministically. Remove the shared random oscillator initialization seed.
+  deterministically. Select AtariAudio's predictable YM2149 initialization.
 - Ignore out-of-range tracker sample IDs and YM register reads.
 - Clamp oversized SNDH timings and explicitly narrow mixed samples for C++20.
 - Disable upstream hardware assertions and compile with wrapping signed

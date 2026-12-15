@@ -34,6 +34,9 @@ namespace synthLib
 		uint32_t process(AudioBuffer& _output, size_t _outputOffset, uint32_t _numChannels, uint32_t _numSamples, bool _allowLessOutput, const TProcessFunc& _processFunc)
 		{
 			TAudioOutputs buffers;
+			// the resampler writes _numSamples from _outputOffset on, and prewarming asks for more
+			// than the caller sized the buffer for: grow it here, where both numbers are known
+			_output.ensureSize(_outputOffset + _numSamples);
 			_output.fillPointers(buffers, _outputOffset);
 			return process(buffers, _numChannels, _numSamples, _allowLessOutput, _processFunc);
 		}
@@ -43,6 +46,9 @@ namespace synthLib
 		float getSamplerateIn() const { return m_samplerateIn; }
 		float getSamplerateOut() const { return m_samplerateOut; }
 		Mode getMode() const { return m_mode; }
+		// Filter delay in input samples that the caller cannot see from the input it is asked for. Zero for the
+		// legacy converter, which asks for its look-ahead up front. Known once process() has run.
+		double getLatency() const;
 		void clearHistory();
 
 	private:

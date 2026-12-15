@@ -9,6 +9,9 @@
 #include "lzh.h"
 #include <stdexcept>
 
+void*	AtariAudioMalloc(size_t size);
+void 	AtariAudioFree(void* p);
+
 bool LzhDepacker::IsLzhPacked(const void* data, uint32_t size)
 {
 	if (size < 22)
@@ -55,7 +58,7 @@ void*	LzhDepacker::Unpack(const void* dataIn, uint32_t inSize, uint32_t& outSize
 
 	r8 += headerSize;
 
-	ret = malloc(originalSize);
+	ret = AtariAudioMalloc(originalSize);
 	if (!ret) return nullptr;
 	bool unpacked = false;
 	try { unpacked = LzUnpack((void*)r8, packedSize, ret, originalSize); }
@@ -66,7 +69,7 @@ void*	LzhDepacker::Unpack(const void* dataIn, uint32_t inSize, uint32_t& outSize
 	}
 	else
 	{
-		free(ret);
+		AtariAudioFree(ret);
 		ret = nullptr;
 	}
 	return ret;

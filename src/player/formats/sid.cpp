@@ -12,6 +12,7 @@ namespace
         std::unique_ptr<SidTune> tune;
         std::unique_ptr<ReSIDfpBuilder> builder;
         std::unique_ptr<sidplayfp> player;
+        std::vector<SampleI16 *> buffers;
         std::vector<uint8_t> kernal, basic, character;
         bool load(const char *path) override
         {
@@ -72,24 +73,22 @@ namespace
             tune->selectSong(i + 1);
             if (!player->load(tune.get()))
                 throw std::runtime_error(player->error());
-            return true;
+            buffers.resize(player->installedSIDs());
+            return !buffers.empty();
         }
         bool render(std::vector<float> &out) override
         {
             int n = player->play(10000);
             if (n <= 0)
                 return false;
-            std::array<SampleI16 *, 3> buffers{};
             player->buffers(buffers.data());
-            unsigned chips = player->installedSIDs();
-            if (!chips || chips > buffers.size())
-                return false;
+            const float scale = 1.0f / (32768.f * buffers.size());
             out.assign(size_t(n) * 2, 0);
-            for (unsigned c = 0; c < chips; ++c)
+            for (const auto *samples : buffers)
                 for (int i = 0; i < n; ++i)
                 {
-                    out[2 * i] += buffers[c][i].left / (32768.f * chips);
-                    out[2 * i + 1] += buffers[c][i].right / (32768.f * chips);
+                    out[2 * i] += samples[i].left * scale;
+                    out[2 * i + 1] += samples[i].right * scale;
                 }
             return true;
         }

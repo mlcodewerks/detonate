@@ -1,7 +1,7 @@
 # AdLib / AdPlug
 
-Vendored from [rePlayer's AdLib backend](https://github.com/arnaud-neny/rePlayer/tree/8b0f10fd39846746a872cf3b42b25f495ac1a2a9/source/Replays/AdLib),
-revision `8b0f10fd39846746a872cf3b42b25f495ac1a2a9`.
+Vendored from [rePlayer's AdLib backend](https://github.com/arnaud-neny/rePlayer/tree/67be78cbe7fb50335de3c6a49516d323c55f6ed4/source/Replays/AdLib),
+revision `67be78cbe7fb50335de3c6a49516d323c55f6ed4`.
 Upstream source notices and the rePlayer frontend reference files are retained.
 AdPlug and libbinio use LGPL 2.1 or later; Nuked OPL3's license is in `adplug/nukedopl.c`.
 See also `../REPLAYER-LICENSE`.

@@ -28,7 +28,7 @@ namespace
         }
         bool reset(unsigned i) override
         {
-            if (!renderer || i >= tracks || !renderer->InitSubSong(int(i + 1)))
+            if (!renderer || i >= tracks || !renderer->InitSubSong(int(i + 1), true))
                 return false;
             const uint32_t samples = renderer->GetSubsongDurationSample(int(i + 1));
             duration = samples ? unsigned(uint64_t(samples) * 1000 / rate) : 180000;

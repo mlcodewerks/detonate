@@ -44,6 +44,46 @@ static bytes mod()
     for (unsigned i = 0; i < 32; ++i) b[2108+i] = i < 16 ? 96 : uint8_t(-96);
     return b;
 }
+static void le32(bytes &b, size_t offset, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+        b[offset + i] = uint8_t(value >> (8 * i));
+}
+static bytes usf_container(const bytes &reserved, const char *tags = "")
+{
+    bytes b(16);
+    std::memcpy(b.data(), "PSF\x21", 4);
+    le32(b, 4, uint32_t(reserved.size()));
+    b.insert(b.end(), reserved.begin(), reserved.end());
+    b.insert(b.end(), tags, tags + std::strlen(tags));
+    return b;
+}
+static bytes usf_library()
+{
+    constexpr size_t rdram = 0x75c, audio = 0x1000, dma_bytes = 0x3fff8;
+    bytes state(rdram + audio + dma_bytes);
+    le32(state, 0, 0x23d8a6c8); // Project64 state signature
+    le32(state, 4, 0x400000);  // RDRAM size
+    le32(state, 72, 781250);   // VI timer
+    le32(state, 76, 0x80000000);
+    le32(state, 80 + 32 * 16 + 12 * 4, 0x34000000); // CP0 status
+    const uint32_t program[] = {
+        0x3c08a450, 0x34091000, 0xad090000, // AI registers and DMA address
+        0x3c090003, 0x3529fff8, 0xad090004, // Start an audio DMA
+        0x1000ffff, 0,                      // Wait for the DMA to play
+    };
+    for (size_t i = 0; i < std::size(program); ++i)
+        le32(state, rdram + i * 4, program[i]);
+    for (size_t frame = 0; frame < dma_bytes / 4; ++frame)
+        le32(state, rdram + audio + frame * 4, frame % 32 < 16 ? 0x3000d000 : 0xd0003000);
+
+    bytes reserved(16); // No ROM section, then one save-state chunk at offset zero.
+    le32(reserved, 4, 0x34365253);
+    le32(reserved, 8, uint32_t(state.size()));
+    reserved.insert(reserved.end(), state.begin(), state.end());
+    reserved.resize(reserved.size() + 4);
+    return usf_container(reserved);
+}
 static bytes two_prt_subsongs(const bytes &old)
 {
     // Convert the audible old-format fixture to two version 1.5 subsongs.
@@ -99,6 +139,15 @@ int main(int argc, char **argv)
     bytes prt{std::istreambuf_iterator<char>(f),{}};
     auto a = imf(), m = mod();
     save("new-replays.imf",a); save("new-replays.mod",m);
+    save("new-replays.usflib", usf_library());
+    save("new-replays.miniusf", usf_container({}, "[TAG]_lib=new-replays.usflib\ntitle=USF fixture\nlength=0:02\n"));
+    {
+        std::unique_ptr<auddecode> d(create_usf());
+        verify(*d, "new-replays.miniusf", false, {});
+        check(std::string(d->song_title()) == "USF fixture" && d->song_duration() == 2000, "miniUSF metadata");
+    }
+    std::filesystem::remove("new-replays.miniusf");
+    std::filesystem::remove("new-replays.usflib");
     { std::unique_ptr<auddecode> d(create_adlib()); verify(*d,"new-replays.imf",false,a); }
     { std::unique_ptr<auddecode> d(create_adlib()); verify(*d,"memory.imf",true,a); }
     { std::unique_ptr<auddecode> d(create_pretracker()); verify(*d,prt_path.c_str(),false,prt); }
@@ -154,5 +203,5 @@ int main(int argc, char **argv)
     check(music_play_memory(members[0].name,m,nullptr,&members),"UADE archive companion fallback"); music_stop();
     std::filesystem::remove("dm2.tone");
     std::filesystem::remove("new-replays.imf"); std::filesystem::remove("new-replays.mod");
-    std::puts("AdLib, PreTracker and UADE playback checks passed.");
+    std::puts("USF, AdLib, PreTracker and UADE playback checks passed.");
 }

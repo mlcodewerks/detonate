@@ -41,6 +41,7 @@ gme_sources = files(
   'gme/Sap_Emu.cpp',
   'gme/Sms_Apu.cpp',
   'gme/Snes_Spc.cpp',
+  'gme/Sp2_Emu.cpp',
   'gme/Spc_Cpu.cpp',
   'gme/Spc_Dsp.cpp',
   'gme/Spc_Emu.cpp',

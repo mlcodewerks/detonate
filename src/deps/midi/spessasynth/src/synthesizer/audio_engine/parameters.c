@@ -23,6 +23,7 @@
 #define SS_GAIN_FACTOR 0.6
 
 /* From the channel files. */
+extern SS_MIDISystem ss_channel_get_system(const SS_MIDIChannel *ch);
 void ss_channel_all_sound_off(SS_MIDIChannel *ch);
 
 /* ── updateInternalParams ────────────────────────────────────────────────── */
@@ -44,12 +45,17 @@ void ss_channel_update_internal_params(SS_MIDIChannel *ch) {
 	const double gm_key = p ? p->midi_params.key_shift : 0.0;
 	const double gs_tune = p ? p->system_params.fine_tune : 0.0;
 	const double gm_tune = p ? p->midi_params.fine_tune : 0.0;
+	const bool pitch_based = p ? p->system_params.pitch_based_key_shift : false;
+	/* The two MIDI key-shift layers move as one: either both remap the
+	 * keyboard or both bend the pitch, never one of each. */
+	const double midi_key_shift = gm_key + cm->key_shift;
 
 	/* Tuning in cents — global layers are ignored for drum channels. */
 	/* A drum channel takes the channel *system* layer alone -- not the channel
 	 * MIDI layer with it, which the port had been adding. */
 	ch->current_tuning = drum ? cs->fine_tune
-	                          : (gs_tune + gm_tune + cs->fine_tune + cm->fine_tune);
+	                          : (gs_tune + gm_tune + cs->fine_tune + cm->fine_tune +
+	                             (pitch_based ? midi_key_shift * 100.0 : 0.0));
 
 	/* Panning — normalized [-1;1] layers scaled into the -500..500 range. */
 	ch->current_pan = (gs_pan + gm_pan + cs->pan) * 500.0f;
@@ -59,7 +65,8 @@ void ss_channel_update_internal_params(SS_MIDIChannel *ch) {
 	/* Truncated toward zero, as upstream's Math.trunc is -- floor would send a
 	 * fractional negative key shift a semitone further down. */
 	ch->current_key_shift = (int)(drum ? cs->key_shift
-	                                   : (gs_key + gm_key + cs->key_shift + cm->key_shift));
+	                                   : (gs_key + cs->key_shift +
+	                                      (pitch_based ? 0.0 : midi_key_shift)));
 
 	/* Output gain — multiplicative across every layer. */
 	/* The global MIDI layer is master volume, which is squared -- it
@@ -75,6 +82,7 @@ void ss_channel_update_internal_params(SS_MIDIChannel *ch) {
  * is only used when a channel is first created. */
 void ss_channel_reset_system_parameters(SS_MIDIChannel *ch) {
 	ch->system_params.preset_lock = false;
+	ch->system_params.locked_system = SS_SYSTEM_GS;
 	ch->system_params.is_muted = false;
 	ch->system_params.gain = 1.0;
 	ch->system_params.pan = 0.0;
@@ -94,11 +102,24 @@ void ss_channel_reset_midi_parameters(SS_MIDIChannel *ch) {
 	ch->midi_params.random_pan = false;
 	ch->midi_params.assign_mode = 2;
 	ch->midi_params.efx_assign = false;
+	ch->midi_params.eq_enabled = true;
 	ch->midi_params.cc1 = 0x10;
 	ch->midi_params.cc2 = 0x11;
-	ch->midi_params.drum_map = 0;
+	/* Upstream's resetMIDIParameter("drumMap"): part 10 carries the drum setup
+	 * owned by the active system, every other part starts melodic. Drum-setup
+	 * SysEx only addresses parts whose map matches its setup number, so a map
+	 * of 0 everywhere silently drops every GS and XG drum edit.  Only plain
+	 * XG owns XG's setup: a GM2 part 10 starts in the GS kit map. */
+	const SS_MIDISystem system = ss_channel_get_system(ch);
+	ch->midi_params.drum_map = ((ch->channel_number % 16) == 9)
+		? (uint8_t)(system == SS_SYSTEM_XG ? SS_DEFAULT_XG_DRUM_MAP
+		                                   : SS_DEFAULT_GS_DRUM_MAP)
+		: SS_MELODIC_MAP;
 	ch->midi_params.velocity_sense_depth = 64;
 	ch->midi_params.velocity_sense_offset = 64;
+	ch->midi_params.dry_level = 127;
+	ch->midi_params.xg_insertion_assigned = false;
+	ch->midi_params.xg_insertion_number = -1;
 }
 
 /* ── Channel parameter setters ───────────────────────────────────────────── */
@@ -109,9 +130,15 @@ void ss_channel_set_system_parameter(SS_MIDIChannel *ch,
 	if(!ch) return;
 	SS_ChannelSystemParameter *sp = &ch->system_params;
 	switch(param) {
-		case SS_CHANNEL_SYS_PRESET_LOCK:
-			sp->preset_lock = value != 0.0;
+		case SS_CHANNEL_SYS_PRESET_LOCK: {
+			const bool next = value != 0.0;
+			/* Upstream's change guard: the system is captured only on the
+			 * false-true transition, so re-setting the lock keeps the original. */
+			if(sp->preset_lock == next) break;
+			sp->preset_lock = next;
+			if(next && ch->synth) sp->locked_system = ch->synth->midi_params.system;
 			break;
+		}
 		case SS_CHANNEL_SYS_IS_MUTED:
 			sp->is_muted = value != 0.0;
 			/* Silence the channel immediately when muting. */
@@ -175,6 +202,9 @@ void ss_channel_set_midi_parameter(SS_MIDIChannel *ch,
 		case SS_CHANNEL_MIDI_EFX_ASSIGN:
 			mp->efx_assign = value != 0.0;
 			break;
+		case SS_CHANNEL_MIDI_EQ_ENABLED:
+			mp->eq_enabled = value != 0.0;
+			break;
 		case SS_CHANNEL_MIDI_CC1:
 			mp->cc1 = (uint8_t)value;
 			break;
@@ -210,9 +240,18 @@ void ss_processor_init_parameters(SS_Processor *proc) {
 	sp->delay_gain = 1.0;
 	sp->delay_lock = false;
 	sp->insertion_effect_lock = false;
+	sp->equalizer_lock = false;
 	sp->drum_lock = false;
+	sp->user_drum_lock = false;
+	sp->xg_reverb_lock = false;
+	sp->xg_chorus_lock = false;
+	sp->xg_variation_lock = false;
+	sp->xg_insertion_lock = false;
+	sp->xg_variation_gain = 1.0;
 	sp->black_midi_mode = false;
 	sp->device_id = -1;
+	sp->pitch_based_key_shift = false;
+	sp->custom_vibrato = false;
 	sp->gain = 1.0;
 	sp->pan = 0.0;
 	sp->key_shift = 0.0;
@@ -276,8 +315,26 @@ void ss_processor_set_system_parameter(SS_Processor *proc,
 		case SS_GLOBAL_SYS_INSERTION_EFFECT_LOCK:
 			sp->insertion_effect_lock = value != 0.0;
 			break;
+		case SS_GLOBAL_SYS_EQUALIZER_LOCK:
+			sp->equalizer_lock = value != 0.0;
+			break;
 		case SS_GLOBAL_SYS_DRUM_LOCK:
 			sp->drum_lock = value != 0.0;
+			break;
+		case SS_GLOBAL_SYS_USER_DRUM_LOCK:
+			sp->user_drum_lock = value != 0.0;
+			break;
+		case SS_GLOBAL_SYS_XG_REVERB_LOCK:
+			sp->xg_reverb_lock = value != 0.0;
+			break;
+		case SS_GLOBAL_SYS_XG_CHORUS_LOCK:
+			sp->xg_chorus_lock = value != 0.0;
+			break;
+		case SS_GLOBAL_SYS_XG_VARIATION_LOCK:
+			sp->xg_variation_lock = value != 0.0;
+			break;
+		case SS_GLOBAL_SYS_XG_INSERTION_LOCK:
+			sp->xg_insertion_lock = value != 0.0;
 			break;
 		case SS_GLOBAL_SYS_BLACK_MIDI_MODE:
 			sp->black_midi_mode = value != 0.0;
@@ -312,6 +369,24 @@ void ss_processor_set_system_parameter(SS_Processor *proc,
 			break;
 		case SS_GLOBAL_SYS_MONOPHONIC_RETRIGGER:
 			sp->monophonic_retrigger = value != 0.0;
+			break;
+		case SS_GLOBAL_SYS_XG_VARIATION_GAIN:
+			sp->xg_variation_gain = value;
+			break;
+		case SS_GLOBAL_SYS_PITCH_BASED_KEY_SHIFT: {
+			const bool prev = sp->pitch_based_key_shift;
+			sp->pitch_based_key_shift = value != 0.0;
+			/* Held notes would be released with the other interpretation of
+			 * their key shift, so upstream kills them on this change. */
+			if(prev != sp->pitch_based_key_shift) {
+				for(int i = 0; i < proc->channel_count; i++)
+					if(proc->midi_channels[i])
+						ss_channel_all_sound_off(proc->midi_channels[i]);
+			}
+			break;
+		}
+		case SS_GLOBAL_SYS_CUSTOM_VIBRATO:
+			sp->custom_vibrato = value != 0.0;
 			break;
 	}
 	proc_update_all_channels(proc);

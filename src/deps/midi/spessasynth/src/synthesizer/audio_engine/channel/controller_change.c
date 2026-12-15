@@ -27,6 +27,7 @@ extern void ss_voice_compute_modulators(SS_Voice *v, const SS_MIDIChannel *ch,
                                         double time);
 
 extern void ss_channel_reset_rp15(SS_MIDIChannel *ch, double time);
+extern SS_MIDISystem ss_channel_get_system(const SS_MIDIChannel *ch);
 
 void ss_channel_data_entry(SS_MIDIChannel *ch, double time);
 
@@ -73,6 +74,9 @@ void ss_channel_set_tuning(SS_MIDIChannel *ch, double cents) {
 
 void ss_channel_set_modulation_depth(SS_MIDIChannel *ch, double cents) {
 	ss_channel_set_custom_controller(ch, SS_CUSTOM_CTRL_MODULATION_MULTIPLIER, cents / 50.0);
+	/* Sounding voices follow RPN 5 through the Modulation Depth Range source. */
+	ss_channel_compute_modulators_for(ch, ch->synth ? ch->synth->current_time : 0.0,
+	                                   0, SS_MODSRC_MODULATION_DEPTH_RANGE);
 }
 
 void ss_channel_controller(SS_MIDIChannel *ch, int cc, int val, double time) {
@@ -101,41 +105,59 @@ void ss_channel_controller(SS_MIDIChannel *ch, int cc, int val, double time) {
 
 	ch->midi_controllers[cc] = (val << 7) | (ch->midi_controllers[cc] & 0x7f);
 
+	const SS_MIDISystem system = ss_channel_get_system(ch);
+
 	switch(cc) {
-		case SS_MIDCON_ALL_NOTES_OFF: /* all notes off */
+		/* Omni and mono mode messages act as All Notes Off too, as MIDI 1.0
+		 * asks (SFe 4.0, section 11.5): the notes are released, not cut. */
+		case SS_MIDCON_ALL_NOTES_OFF:
+		case SS_MIDCON_OMNI_MODE_OFF:
+		case SS_MIDCON_OMNI_MODE_ON:
+		case SS_MIDCON_MONO_MODE_ON:
+		case SS_MIDCON_POLY_MODE_ON:
 			ss_channel_all_notes_off(ch, time);
+			/* The mode changes after the notes off, so they follow the previous mode */
+			if(cc == SS_MIDCON_POLY_MODE_ON) {
+				if(!ch->midi_params.poly_mode) {
+					ch->midi_params.poly_mode = true;
+					/* A mode switch starts mono mode fresh, without a note to
+					 * take over; re-sending the same mode keeps the held note. */
+					ch->last_mono_note = -1;
+				}
+			} else if(cc == SS_MIDCON_MONO_MODE_ON) {
+				if(ch->midi_params.poly_mode) {
+					ch->midi_params.poly_mode = false;
+					ch->last_mono_note = -1;
+				}
+			}
 			break;
 		case SS_MIDCON_ALL_SOUND_OFF: /* all sound off */
 			ss_channel_all_sound_off(ch);
 			break;
 
-		case SS_MIDCON_POLY_MODE_ON:
-			ss_channel_all_sound_off(ch);
-			ch->midi_params.poly_mode = true;
-			break;
-
-		case SS_MIDCON_MONO_MODE_ON:
-			ss_channel_all_sound_off(ch);
-			ch->midi_params.poly_mode = false;
+		case SS_MIDCON_PAN:
+			/* Any explicit pan disables random pan. */
+			if(ch->midi_params.random_pan) ch->midi_params.random_pan = false;
+			ss_channel_compute_modulators_for(ch, time, 1, cc);
 			break;
 
 		case SS_MIDCON_BANK_SELECT:
-			ch->bank_msb = val;
-			/* Ensure that for XG, drum channels always are 127
+			/* GM ignores bank selects. */
+			if(system == SS_SYSTEM_GM) break;
+			/* XG "DRUM PART PROTECT MODE", which upstream keeps always on:
+			 * part 10 only receives the drum banks 120, 126 and 127 and can
+			 * never be melodic.  GM2 has no such rule -- its part 10 turns
+			 * melodic with bank 121.
 			 * Testcase
-			 * Dave-Rodgers-D-j-Vu-Anonymous-20200419154845-nonstop2k.com.mid
-			 */
-			if(ch->channel_number % 16 == 9 &&
-			   ch->synth && ch->synth->midi_params.system == SS_SYSTEM_XG) {
-				ch->bank_msb = 127;
-			}
-			if(ch->synth && ch->synth->midi_params.system == SS_SYSTEM_XG) {
-				ch->drum_channel = ch->bank_msb == 120 || ch->bank_msb == 127;
-			}
+			 * Dave-Rodgers-D-j-Vu-Anonymous-20200419154845-nonstop2k.com.mid */
+			if(!ss_bank_selects_xg_drum_kit((unsigned int)val) &&
+			   (ch->channel_number % 16) == 9 && system == SS_SYSTEM_XG) break;
+			if(!ch->system_params.preset_lock) ch->bank_msb = (uint8_t)val;
 			break;
 
 		case SS_MIDCON_BANK_SELECT_LSB:
-			ch->bank_lsb = val;
+			if(system == SS_SYSTEM_GM) break;
+			if(!ch->system_params.preset_lock) ch->bank_lsb = (uint8_t)val;
 			break;
 
 		/* Check for RPN and NRPN and data entry */
@@ -209,13 +231,6 @@ void ss_channel_controller(SS_MIDIChannel *ch, int cc, int val, double time) {
 			}
 			break;
 
-		case SS_MIDCON_VARIATION_DEPTH:
-			/* CC#94 is the delay send.  Upstream recomputes which effects are
-			 * active here; without it the delay bus stays switched off and the
-			 * send is silent no matter what level is asked for. */
-			if(ch->synth) ss_processor_update_active_effects(ch->synth);
-			break;
-
 		case SS_MIDCON_RESET_ALL_CONTROLLERS: /* reset all controllers */
 			ss_channel_reset_rp15(ch, time);
 			break;
@@ -233,4 +248,5 @@ void ss_channel_controller(SS_MIDIChannel *ch, int cc, int val, double time) {
 			ss_channel_compute_modulators_for(ch, time, 1, cc);
 			break;
 	}
+	ss_channel_recompute_matrix(ch);
 }

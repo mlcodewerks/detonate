@@ -151,3 +151,13 @@ void sidplayfp::surround(bool enabled)
 {
     sidplayer.surround(enabled);
 }
+
+bool sidplayfp::installedOpl() const
+{
+    return sidplayer.installedOpl();
+}
+
+short* sidplayfp::oplBuffer() const
+{
+    return sidplayer.oplBuffer();
+}

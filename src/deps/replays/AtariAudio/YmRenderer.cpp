@@ -1,6 +1,6 @@
 //----------------------------------------------------------
 //
-//	AtariAudio 1.26
+//	AtariAudio 1.31
 //	Small & accurate ATARI-ST audio emulation
 //	by Arnaud Carré aka Leonard/Oxygene (@leonard_coder)
 //
@@ -86,8 +86,9 @@ bool YmRenderer::Load(const void* rawYmFile, uint32_t ymFileSize, uint32_t hostR
 	else
 	{
 		si.rawBinaryDataSize = ymFileSize;
-		si.rawBinaryData = malloc(si.rawBinaryDataSize);
-		if (!si.rawBinaryData) return false;
+		si.rawBinaryData = AtariAudioMalloc(si.rawBinaryDataSize);
+		if (nullptr == si.rawBinaryData)
+			return false;
 		memcpy((void*)si.rawBinaryData, rawYmFile, ymFileSize);
 	}
 
@@ -262,10 +263,9 @@ bool YmRenderer::Load(const void* rawYmFile, uint32_t ymFileSize, uint32_t hostR
 	if (ret)
 	{
 		assert(ymClock > 0);
-		assert(m_songInfo.playerTickRate > 0);
-
 		if (m_ymType != eYmType::eMIX1)		// all format *but* MIX1 should call music driver code per frame tick
 		{
+			assert(m_songInfo.playerTickRate > 0);
 			m_samplePerTick = ComputeHostSamplePerTick(si.hostReplayRate, si.playerTickRate);
 			m_songDurationSample = m_subSongLenInTick[0] * m_samplePerTick;
 		}
@@ -293,7 +293,7 @@ uint32_t YmRenderer::GetSubsongDurationSample(int subsongId) const
 	return m_songDurationSample;
 }
 
-bool YmRenderer::InitSubSong(int subSongId)
+bool YmRenderer::InitSubSong(int subSongId, bool predictibleYm2149State)
 {
 	bool ret = false;
 	if ((subSongId >= 1) && (subSongId <= m_songInfo.subsongCount))
@@ -305,7 +305,7 @@ bool YmRenderer::InitSubSong(int subSongId)
 		m_mixFrac = m_mixSamplePos = 0;
 		if (m_ymType == eYmType::eMIX1) { m_mixPatternPos = -1; FetchNextDigimixBlock(); }
 
-		m_ym2149.Reset(m_songInfo.hostReplayRate, m_songInfo.ym2149Clock);
+		m_ym2149.Reset(m_songInfo.hostReplayRate, m_songInfo.ym2149Clock, predictibleYm2149State);
 		m_mfp.Reset(m_songInfo.hostReplayRate);
 		MuteVoices(0);		// nothing is muted by default
 
@@ -314,6 +314,15 @@ bool YmRenderer::InitSubSong(int subSongId)
 		m_mfp.Write8(0x13, (1 << 5) | (1 << 0));
 		SetTimer(0, 0, 0);
 		SetTimer(1, 0, 0);
+
+		if (eYmType::eMIX1 == m_ymType)
+		{
+			m_mixPatternPos = -1;		// on purpose start at -1 so following FetchNext will fetch the first row
+			FetchNextDigimixBlock();
+			m_mixSamplePos = 0;
+			m_samplePerTick = 0;
+		}
+
 		ret = true;
 	}
 	return ret;

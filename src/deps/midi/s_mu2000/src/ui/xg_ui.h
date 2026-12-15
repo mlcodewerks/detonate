@@ -99,10 +99,21 @@ void request_part(int part);            // part は 0-63
 bool take_part_request();               // 頼みがあれば true（1 回だけ）
 int  shape_window_part();               // パートの音色の窓で見ているパート（一覧で行を選んでも替わる）
 void set_shape_window_part(int part);
+// 音色の窓で、マルチパートのボードのチャンネル（口 E の 0-15）を見ているとき、そのチャンネル。見ていなければ -1。
+// 本体のパートを選ぶ（set_shape_window_part・request_part）と -1 に戻る
+int  shape_window_board();
+void set_shape_window_board(int channel);
+void request_board(int channel);        // 音色の窓を、そのチャンネルで開く頼み
 
 // ---- マスターの窓（マスターボリューム・移調・システムエフェクトの戻り・マスター EQ）を開く頼み。
 // 一覧のマスターの行（MASTER の名前、MASTER EQ の絵）のダブルクリックから
 void request_master();
+// プラグインボードの窓（gui だけが持つ）。持っているプログラムが set_board_window(true) にしておくと、マスターの窓は
+// ボードの欄を出さずに、その窓を開くボタンだけを出す。プラグインは窓を持たないので、今までどおりマスターの窓に欄が出る
+void set_board_window(bool on);
+bool board_window();
+void request_board_window();
+bool take_board_window_request();       // 頼みがあれば true（1 回だけ）
 bool take_master_request();             // 頼みがあれば true（1 回だけ）
 
 // ---- ドラムセットアップ（XG の 3n rr pp）。エディタのドラムの面と、音色の窓のドラムのタブが使う
@@ -145,7 +156,9 @@ struct out_hooks {
 };
 void set_out_hooks(out_hooks h);
 bool out_ready();
-void out_port_combo();                  // 送り先の品書き（と、送った結果のひとこと）
+// 送り先の品書き（と、送った結果のひとこと）。ctrl_click: その窓では Ctrl＋右クリックでしか送らないとき。
+// 名前を「Ctrl＋右クリックの送り先」にする（「送る」ボタンのある窓は、ただの「送り先」）
+void out_port_combo(bool ctrl_click = false);
 // 部品がカーソルの下にあるとき、送る中身を名乗る（1 コマごとに out_begin_frame で空に戻る）
 void out_begin_frame();
 void out_hover_param(const xg::param &p, int part);  // パートや共通のパラメータ 1 つ
@@ -179,6 +192,10 @@ file_ask take_file_ask(std::vector<u8> &bytes);     // 持ち主が取る（save
 void give_opened_file(std::vector<u8> bytes);       // 持ち主が、読んだ中身を返す
 bool take_opened_file(std::vector<u8> &bytes);      // 頼んだ側が受け取る（1 回だけ）
 bool take_opened_wav(std::vector<u8> &bytes);       // WAV を頼んだ側が受け取る
+// WAV を頼む窓が 2 つ以上あるので、誰が頼んだかを付けられる（0 = サンプリングの窓 = 上の 2 つ）。頼んだ本人だけが受け取る
+enum { WAV_FOR_SAMPLING = 0, WAV_FOR_HARMONIC = 1 };
+void ask_open_wav_for(int who);
+bool take_opened_wav_for(int who, std::vector<u8> &bytes);
 // SmartMedia の画像（サンプリングの窓の「カード」）。中身は読まず、選ばれた場所（UTF-8）だけを返す
 void ask_open_card();
 // MIDI ファイル（何曲でも）。プレイヤーの窓が頼み、道の並びを受け取る。窓を出せる持ち主だけ midi_dialog が真
@@ -278,6 +295,9 @@ void bend_now_line(int part, xg::model &m, const xg_snapshot *ram);
 int shown_bank_msb(int part, xg::model &m, int msb);
 // 試聴で鳴らしている音を止める（窓を閉じたとき）
 void audition_stop(bridge &br);
+// 音色を替えて試聴する（音色を選ぶ面から）。audition_tick は鳴らし始めと止めを進める（面を描くたびに呼ぶ）
+void pick_voice(int part, int msb, int lsb, int prog, xg::model &m, bridge &br);
+void audition_step(bridge &br);
 // **試聴で鳴らす鍵**。パートの音色の窓の鍵盤を右クリックすると印が付き、
 // もう一度右クリックすると消える。**何鍵でも付けられる**ので、和音で試聴できる。
 // パートごとに別に持つ。**覚えない**ので、開き直すと印は無し
@@ -286,6 +306,11 @@ bool audition_key(int part, int note);
 void toggle_audition_key(int part, int note);
 // 印の付いた鍵を若い順に集める。戻りは数（out には最大 max 個）
 int  audition_keys(int part, int *out, int max);
+// 印は、マルチパートのボードのチャンネル（口 E の 0-15）にも付けられる。part に XG_PARTS + チャンネルを渡す。
+// audition_board は、そのチャンネルの音色を替えたときの試聴（印の付いた鍵を 1 秒鳴らす。印が無ければ鳴らさない）。
+// audition_poll は、鳴らし始めと止めを進める（描くたびに呼ぶ）
+void audition_board(int channel, bridge &br);
+void audition_poll(bridge &br);
 
 // ---- 説明（ヘルプ）。見出しや名前にカーソルを当てると、何に効くのかを出す（日本語・英語）。
 // 邪魔な人もいるので、窓の上のチェックボックスで消せる。選んだ状態は

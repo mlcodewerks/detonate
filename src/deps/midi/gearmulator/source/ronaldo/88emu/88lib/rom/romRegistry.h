@@ -58,6 +58,19 @@ namespace emu88Lib
         // The CM-32L's later sibling, shared with the CM-500's LA half and the LAPC-N: the same
         // ROMs but its own control ROM, on an 80C198 at two clocks per state.
         Cm32ln,
+        // A 16 KiB boot ROM that loads the operating system off the system disk, which is
+        // therefore part of the set. Wave ROMs A-C are the CM-32P's three.
+        Mv30,
+        // The SK-88Pro keyboard: the SC-88Pro engine with its program split over an EPROM
+        // (Program) and an undumped parameter mask ROM, whose contents the SC-88Pro control
+        // ROM carries at the same addresses (Control). Wave ROMs are the SC-88Pro's.
+        Sk88Pro,
+        // The SC-880: the SC-88Pro board with its own 2 MiB control ROM.
+        Sc880,
+        // The PRO-E arranger: an HC11 program ROM and four pattern ROMs (Data 0-3).
+        ProE,
+        // The JV-1080's successor: its own boot and program ROMs, the JV-1080's four wave ROMs.
+        Nu20b,
 
         Count
     };
@@ -83,7 +96,7 @@ namespace emu88Lib
         // one mask ROM.
         Control,
         // On-chip boot ROM, kept separate from the external program ROM
-        // (SC-55mk2 H8/532, SC-8850 SH7016).
+        // (SC-55mk2 H8/532, SC-8820 and SC-8850 SH7016).
         Internal,
         // External executable flash.
         Program,
@@ -94,6 +107,11 @@ namespace emu88Lib
         // Microcode for a fixed-function DSP: the CM-32L's Boss reverb gate
         // array steps through it once per sample.
         Reverb,
+        // A floppy image the boot ROM loads the operating system from (MV-30): a
+        // raw sector dump, read like a ROM and never written.
+        Disk,
+        // An LCD controller's external character generator ROM.
+        Font,
 
         Count
     };
@@ -131,6 +149,10 @@ namespace emu88Lib
         {RomDevice::Sc88Pro, RomSlot::Wave, 1, 5, 0x800000, 0x400000, false},
         {RomDevice::VeGsPro, RomSlot::Wave, 0, 3, 0x800000, 0x400000, false},
         {RomDevice::VeGsPro, RomSlot::Wave, 1, 5, 0x800000, 0x400000, false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 0, 3, 0x800000, 0x400000, false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 1, 5, 0x800000, 0x400000, false},
+        {RomDevice::Sc880, RomSlot::Wave, 0, 3, 0x800000, 0x400000, false},
+        {RomDevice::Sc880, RomSlot::Wave, 1, 5, 0x800000, 0x400000, false},
     };
 
     // The composite this index is the whole image of, if any.
@@ -163,6 +185,23 @@ namespace emu88Lib
     {
         return findCompositeChip(_device, _slot, _index) != nullptr;
     }
+
+    // An image that also circulates as a read of a larger range, which holds the chip once per
+    // copy: the SC-8820's 64 KiB CPU ROM read as 128 KiB. A dump of dumpSize whose copies are
+    // all the same is recognized as the image of imageSize that one copy is, by its hash. It
+    // is an alternative to that image, never an additional requirement.
+    struct RomMirroredSlot
+    {
+        RomDevice device;
+        RomSlot slot;
+        uint8_t index;
+        size_t imageSize;
+        size_t dumpSize;
+    };
+
+    inline constexpr RomMirroredSlot g_romMirroredSlots[] = {
+        {RomDevice::Sc8820, RomSlot::Internal, 0, 0x10000, 0x20000},
+    };
 
     // Required filenames are intentionally independent of the known hashes
     // below. A correctly sized file with one of these basenames is allowed to
@@ -207,8 +246,23 @@ namespace emu88Lib
         {RomDevice::Cm32p, RomSlot::Wave, 0, 0x80000, "cm32p_wave0.bin", false},
         {RomDevice::Cm32p, RomSlot::Wave, 1, 0x80000, "cm32p_wave1.bin", false},
         {RomDevice::Cm32p, RomSlot::Wave, 2, 0x80000, "cm32p_wave2.bin", false},
+        // Wave ROMs A to F, as MAME names them roland_d70_waverom-a.bin to -f.bin; A to C are the
+        // CM-32P's three. The system disk is the raw 80 x 2 x 9 x 512 sector image.
+        {RomDevice::Mv30, RomSlot::Program, 0, 0x4000, "mv30_boot.bin", false},
+        {RomDevice::Mv30, RomSlot::Wave, 0, 0x80000, "mv30_wave_a.bin", false},
+        {RomDevice::Mv30, RomSlot::Wave, 1, 0x80000, "mv30_wave_b.bin", false},
+        {RomDevice::Mv30, RomSlot::Wave, 2, 0x80000, "mv30_wave_c.bin", false},
+        {RomDevice::Mv30, RomSlot::Wave, 3, 0x80000, "mv30_wave_d.bin", false},
+        {RomDevice::Mv30, RomSlot::Wave, 4, 0x80000, "mv30_wave_e.bin", false},
+        {RomDevice::Mv30, RomSlot::Wave, 5, 0x80000, "mv30_wave_f.bin", false},
+        {RomDevice::Mv30, RomSlot::Font, 0, 0x400, "mv30_lcd_font.bin", false},
+        {RomDevice::Mv30, RomSlot::Disk, 0, 0xb4000, "mv30_system.img", false},
+        {RomDevice::ProE, RomSlot::Program, 0, 0x4000, "proe_ic4.bin", false},
+        {RomDevice::ProE, RomSlot::Data, 0, 0x10000, "proe_ic6.bin", false},
+        {RomDevice::ProE, RomSlot::Data, 1, 0x10000, "proe_ic7.bin", false},
+        {RomDevice::ProE, RomSlot::Data, 2, 0x10000, "proe_ic17.bin", false},
+        {RomDevice::ProE, RomSlot::Data, 3, 0x10000, "proe_ic18.bin", false},
         {RomDevice::Sc8820, RomSlot::Internal, 0, 0x10000, "sc8820_internal.bin", false},
-        {RomDevice::Sc8820, RomSlot::Internal, 0, 0x20000, "sc8820_internal.bin", false},
         {RomDevice::Sc8820, RomSlot::Program, 0, 0x200000, "sc8820_program.bin", false},
         {RomDevice::Sc8820, RomSlot::Wave, 0, 0x1000000, "sc8820_wave0.bin", false},
         {RomDevice::Sc8820, RomSlot::Wave, 1, 0x800000, "sc8820_wave1.bin", false},
@@ -232,6 +286,25 @@ namespace emu88Lib
         {RomDevice::VeGsPro, RomSlot::Wave, 0, 0x800000, "vegspro_wave0.bin", false},
         {RomDevice::VeGsPro, RomSlot::Wave, 1, 0x800000, "vegspro_wave1.bin", false},
         {RomDevice::VeGsPro, RomSlot::Wave, 2, 0x400000, "vegspro_wave2.bin", false},
+        // The SK-88Pro takes the SC-88Pro's control and wave images under their names.
+        {RomDevice::Sk88Pro, RomSlot::Program, 0, 0x80000, "sk88pro_program.bin", true},
+        {RomDevice::Sk88Pro, RomSlot::Control, 0, 0x100000, "sc88pro_control.bin", true},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 0, 0x800000, "sc88pro_wave0.bin", false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 1, 0x800000, "sc88pro_wave1.bin", false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 2, 0x400000, "sc88pro_wave2.bin", false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 3, 0x400000, "sc88pro_wave_cs0.bin", false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 4, 0x400000, "sc88pro_wave_cs1.bin", false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 5, 0x400000, "sc88pro_wave_cs2.bin", false},
+        {RomDevice::Sk88Pro, RomSlot::Wave, 6, 0x400000, "sc88pro_wave_cs3.bin", false},
+        // The SC-880 takes the SC-88Pro's wave images under their names.
+        {RomDevice::Sc880, RomSlot::Control, 0, 0x200000, "sc880_control.bin", true},
+        {RomDevice::Sc880, RomSlot::Wave, 0, 0x800000, "sc88pro_wave0.bin", false},
+        {RomDevice::Sc880, RomSlot::Wave, 1, 0x800000, "sc88pro_wave1.bin", false},
+        {RomDevice::Sc880, RomSlot::Wave, 2, 0x400000, "sc88pro_wave2.bin", false},
+        {RomDevice::Sc880, RomSlot::Wave, 3, 0x400000, "sc88pro_wave_cs0.bin", false},
+        {RomDevice::Sc880, RomSlot::Wave, 4, 0x400000, "sc88pro_wave_cs1.bin", false},
+        {RomDevice::Sc880, RomSlot::Wave, 5, 0x400000, "sc88pro_wave_cs2.bin", false},
+        {RomDevice::Sc880, RomSlot::Wave, 6, 0x400000, "sc88pro_wave_cs3.bin", false},
         {RomDevice::Sc8850, RomSlot::Internal, 0, 0x10000, "sc8850_internal.bin", false},
         {RomDevice::Sc8850, RomSlot::Program, 0, 0x100000, "sc8850_program.bin", false},
         {RomDevice::Sc8850, RomSlot::Data, 0, 0x200000, "sc8850_data.bin", false},
@@ -294,6 +367,12 @@ namespace emu88Lib
         {RomDevice::Miig5, RomSlot::Internal, 0, 0x40000, "miig5_internal.bin", false},
         {RomDevice::Miig5, RomSlot::Program, 0, 0x200000, "miig5_program.bin", false},
         {RomDevice::Miig5, RomSlot::Wave, 0, 0x2000000, "miig5_wave.bin", false},
+        {RomDevice::Nu20b, RomSlot::Internal, 0, 0x10000, "nu20b_internal.bin", false},
+        {RomDevice::Nu20b, RomSlot::Program, 0, 0x200000, "nu20b_program.bin", false},
+        {RomDevice::Nu20b, RomSlot::Wave, 0, 0x200000, "nu10b_wave0.bin", false},
+        {RomDevice::Nu20b, RomSlot::Wave, 1, 0x200000, "nu10b_wave1.bin", false},
+        {RomDevice::Nu20b, RomSlot::Wave, 2, 0x200000, "nu10b_wave2.bin", false},
+        {RomDevice::Nu20b, RomSlot::Wave, 3, 0x200000, "nu10b_wave3.bin", false},
     };
 
     inline constexpr size_t g_romFileSpecCount = sizeof(g_romFileSpecs) / sizeof(g_romFileSpecs[0]);
@@ -306,7 +385,8 @@ namespace emu88Lib
         // Chip index within a multi-image slot, or zero for a single image.
         uint8_t index;
         // Exact byte count. Nothing of another size is ever read, so this
-        // doubles as the scan's prefilter.
+        // doubles as the scan's prefilter; the signature in romSignatures.h
+        // is the second one.
         size_t size;
         // MD5 of this source layout, after optional CPU word-order normalization.
         baseLib::MD5 hash;
@@ -360,8 +440,8 @@ namespace emu88Lib
          "1.02", false},
         {romDevices(RomDevice::Cm32l), RomSlot::Control, 0, 0x10000, baseLib::MD5("099552dcbc6a94bb0d2abf1281873fa1"),
          "1.00, LAPC-I", false},
-        {romDevices(RomDevice::Cm32ln), RomSlot::Control, 0, 0x10000, {}, "1.00, CM-32LN/CM-500/LAPC-N", false, false,
-         false, baseLib::SHA1("dc1c5b1b90a4646d00f7daf3679733c7badc7077")},
+        {romDevices(RomDevice::Cm32ln), RomSlot::Control, 0, 0x10000, baseLib::MD5("88f459121acf32923b1d85742c67e9c9"),
+         "1.00, CM-32LN/CM-500/LAPC-N", false},
         {romDevices(RomDevice::Cm32l, RomDevice::Cm32ln), RomSlot::Wave, 0, 0x100000,
          baseLib::MD5("08cdcfa0ed93e9cb16afa76e6ac5f0a4"), "R15449121+R15179945", false},
         {romDevices(RomDevice::Cm32l, RomDevice::Cm32ln, RomDevice::Mt32New), RomSlot::Reverb, 0, 0x8000,
@@ -445,26 +525,63 @@ namespace emu88Lib
         // -----------------------------------------------------------------
         // A P8098 on an 8-bit bus, the firmware in a single banked 128 KiB mask ROM whose upper
         // half holds the ROM Play demo songs, and the reverb microcode R15179917 it shares with
-        // the CM-32L. Only 2.04 has been hashed here; the other three are catalogued from
-        // munt's published digests. 2.03 is the MT-100's firmware; that machine is an MT-32
-        // with a sequencer and a Quick Disk drive on the same main board.
-        {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, {}, "2.07", false, false, false,
-         baseLib::SHA1("47b52adefedaec475c925e54340e37673c11707c")},
-        {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, {}, "2.06", false, false, false,
-         baseLib::SHA1("2869cf4c235d671668cfcb62415e2ce8323ad4ed")},
+        // the CM-32L. 2.03 is the MT-100's firmware; that machine is an MT-32 with a sequencer
+        // and a Quick Disk drive on the same main board.
+        {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, baseLib::MD5("8c4b2c7708be8e88a3ac14777575629c"),
+         "2.07", false},
+        {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, baseLib::MD5("daa3ea8e557b85e1ae25a1348db37343"),
+         "2.06", false},
         {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, baseLib::MD5("615a866337ecb752768ac03ed4ddf85c"),
          "2.04, 88-11-11", false},
-        {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, {}, "2.03, MT-100", false, false, false,
-         baseLib::SHA1("5837064c9df4741a55f7c4d8787ac158dff2d3ce")},
+        {romDevices(RomDevice::Mt32New), RomSlot::Control, 0, 0x20000, baseLib::MD5("ef4978c0a278f284d12b1632aa0b804b"),
+         "2.03, MT-100", false},
 
         {romDevices(RomDevice::Cm32p), RomSlot::Program, 0, 0x10000, baseLib::MD5("ccd61a220f433a62a53b48eb9bb36827"),
          "1.00", false},
-        {romDevices(RomDevice::Cm32p), RomSlot::Wave, 0, 0x80000, baseLib::MD5("21efdc888020fe99303ef34265349021"),
-         "R15179970", false},
-        {romDevices(RomDevice::Cm32p), RomSlot::Wave, 1, 0x80000, baseLib::MD5("69e39536391fe79250f67cd3c7794217"),
-         "R15179971", false},
-        {romDevices(RomDevice::Cm32p), RomSlot::Wave, 2, 0x80000, baseLib::MD5("512bee180e2390b896484adb01f1d215"),
-         "R15179972", false},
+        // The MV-30 carries these three as its wave ROMs A to C, at the same indices.
+        {romDevices(RomDevice::Cm32p, RomDevice::Mv30), RomSlot::Wave, 0, 0x80000,
+         baseLib::MD5("21efdc888020fe99303ef34265349021"), "R15179970", false},
+        {romDevices(RomDevice::Cm32p, RomDevice::Mv30), RomSlot::Wave, 1, 0x80000,
+         baseLib::MD5("69e39536391fe79250f67cd3c7794217"), "R15179971", false},
+        {romDevices(RomDevice::Cm32p, RomDevice::Mv30), RomSlot::Wave, 2, 0x80000,
+         baseLib::MD5("512bee180e2390b896484adb01f1d215"), "R15179972", false},
+
+        // -----------------------------------------------------------------
+        // MV-30
+        // -----------------------------------------------------------------
+        // The boot ROM, the three wave ROMs it adds to the CM-32P's, the LCD module's T6963C
+        // character generator and the system disks. Both disk versions label themselves
+        // "MV-30 System Disk Ver.1.0"; the versions are the ones they circulate under.
+        {romDevices(RomDevice::Mv30), RomSlot::Program, 0, 0x4000, baseLib::MD5("d49350c3b4e63a890c7719c0ada10fa5"),
+         "boot 1.03", false},
+        {romDevices(RomDevice::Mv30), RomSlot::Wave, 3, 0x80000, baseLib::MD5("29a74bbbca5a25e6071ff7de3df78341"),
+         "D", false},
+        {romDevices(RomDevice::Mv30), RomSlot::Wave, 4, 0x80000, baseLib::MD5("53da9e576c406a68d22791f2e59bd3b2"),
+         "E", false},
+        {romDevices(RomDevice::Mv30), RomSlot::Wave, 5, 0x80000, baseLib::MD5("b308e81824827691a53037fb15fee317"),
+         "F", false},
+        {romDevices(RomDevice::Mv30), RomSlot::Font, 0, 0x400, baseLib::MD5("732a497464f8f69ccd480dbf61ff0a03"),
+         "T6963C CG ROM 0101", false},
+        {romDevices(RomDevice::Mv30), RomSlot::Disk, 0, 0xb4000, baseLib::MD5("b6c7e3ae2abdd31720c61f07bc9f71b6"),
+         "1.091", false},
+        {romDevices(RomDevice::Mv30), RomSlot::Disk, 0, 0xb4000, baseLib::MD5("bea309a1fefa5ca4a43a3bf9417516db"),
+         "1.08", false},
+
+        // -----------------------------------------------------------------
+        // PRO-E
+        // -----------------------------------------------------------------
+        // The program ROM says "ver 01.00 041389" on its test screen. The pattern ROMs hold
+        // code as well as the styles: the program calls into the banked window.
+        {romDevices(RomDevice::ProE), RomSlot::Program, 0, 0x4000, baseLib::MD5("359d35b9238cf7492218a681fd3003e0"),
+         "1.00", false},
+        {romDevices(RomDevice::ProE), RomSlot::Data, 0, 0x10000, baseLib::MD5("ddf9ba6a5690558107e81f10b2e5dc0d"),
+         "IC6", false},
+        {romDevices(RomDevice::ProE), RomSlot::Data, 1, 0x10000, baseLib::MD5("5fded9504cfd4142f6bfa8a3c194902a"),
+         "IC7", false},
+        {romDevices(RomDevice::ProE), RomSlot::Data, 2, 0x10000, baseLib::MD5("c5caa57249fcbc56f65c18a15373a0fa"),
+         "IC17", false},
+        {romDevices(RomDevice::ProE), RomSlot::Data, 3, 0x10000, baseLib::MD5("035f6449672d4c9e82a890adfe03d1af"),
+         "IC18", false},
 
         // -----------------------------------------------------------------
         // SC-88 / SC-88VL
@@ -505,31 +622,39 @@ namespace emu88Lib
         // LCD code and takes MIDI through the sub-MCU.
         //
         // Its three wave ROMs are the VE-GSPro sample set, by part number,
-        // shared with the VE-GS Pro below.
-        {romDevices(RomDevice::Sc88Pro), RomSlot::Control, 0, 0x100000,
+        // shared with the VE-GS Pro below. The 1.02 ROM also stands in for the
+        // SK-88Pro's parameter mask ROM, see there.
+        {romDevices(RomDevice::Sc88Pro, RomDevice::Sk88Pro), RomSlot::Control, 0, 0x100000,
          baseLib::MD5("9d4c2f123b4451d8ee75c3b982760f28"), "1.02", true},
         {romDevices(RomDevice::Sc88Pro), RomSlot::Control, 0, 0x100000,
          baseLib::MD5("784b3ea762b5f96cabdceb33d121d5e4"), "SC-GS A '96", true},
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 0, 0x800000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 0, 0x800000,
          baseLib::MD5("bd33b20bb5e8f51e436e141f81a75c14"), "R01567167, XP-GS 1.01", false},
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 1, 0x800000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 1, 0x800000,
          baseLib::MD5("125ea2056dc208f04a141b3dcdffdb1b"), "R01567178, SC-GS 1.00", false},
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 2, 0x400000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 2, 0x400000,
          baseLib::MD5("48c3887c9a2a574b907242640fa0a320"), "R01233667, SC-GS 1.00", false},
 
         // The same PCM as the five 4 MiB mask ROMs the SC-88Pro board carries instead, one
         // per XP chip select. CS4 is R01233667 unchanged, so the row above already is it;
         // these four are the halves of the two larger parts, in chip-select order.
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 3, 0x400000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 3, 0x400000,
          baseLib::MD5("decc8a499b69e68ee8b121d73410c36b"), "CS0, first half of R01567167, derived reference",
          false},
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 4, 0x400000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 4, 0x400000,
          baseLib::MD5("69933f0a2a3f6f4ab53932f40ba63f74"), "CS1, second half of R01567167, derived reference",
          false},
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 5, 0x400000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 5, 0x400000,
          baseLib::MD5("bda725bd1cf8c3911f906314ca162bed"), "CS2, first half of R01567178, derived reference",
          false},
-        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro), RomSlot::Wave, 6, 0x400000,
+        {romDevices(RomDevice::Sc88Pro, RomDevice::VeGsPro, RomDevice::Sk88Pro, RomDevice::Sc880),
+         RomSlot::Wave, 6, 0x400000,
          baseLib::MD5("94e94038993600555b738e8ccc24d8b8"), "CS3, second half of R01567178, derived reference",
          false},
 
@@ -543,6 +668,29 @@ namespace emu88Lib
         // (MD5 24e1d55fc9e1b03c135994e5ea8589fa).
         {romDevices(RomDevice::VeGsPro), RomSlot::Control, 0, 0x100000,
          baseLib::MD5("f836d9491075c28c1c0587d4876cec65"), "R01780078, SC-GS B '97", true},
+
+        // -----------------------------------------------------------------
+        // SK-88Pro
+        // -----------------------------------------------------------------
+        // The keyboard's program EPROM (MBM27C4096, "Ver1.01" '97): the SC-88Pro's
+        // low 128 KiB and its code bank, moved from 0C0000 to 120000, plus the
+        // keyboard's own code and tables. The tone and drum parameters at
+        // 020000-0BFFFF live in a separate mask ROM that has not been dumped;
+        // the SC-88Pro 1.02 control ROM supplies them (every tone and kit plays
+        // as on the SC-88Pro). Dumped word-swapped; the hash is CPU order.
+        {romDevices(RomDevice::Sk88Pro), RomSlot::Program, 0, 0x80000,
+         baseLib::MD5("b55b02cfcd6b971cc8c4ee10bce50019"), "1.01", true},
+
+        // -----------------------------------------------------------------
+        // SC-880
+        // -----------------------------------------------------------------
+        // Ver 1.04 of 1998-02-17 (the test mode's first page; "GS-64 VER=3.00" is its
+        // GS version), read off the board's bus with the CPU removed. The
+        // rig's A8-A15 header had each adjacent pair of lines crossed; the hash
+        // is the image with those put back (the SC-88Pro's tone data at
+        // 020000-0FFFFF then lines up byte for byte). CPU order.
+        {romDevices(RomDevice::Sc880), RomSlot::Control, 0, 0x200000,
+         baseLib::MD5("052707d6a9ec7c4f03d60d1f10464bf0"), "1.04", true},
 
         // -----------------------------------------------------------------
         // SC-8850
@@ -572,6 +720,11 @@ namespace emu88Lib
         // -----------------------------------------------------------------
         // The first 20 MiB supplies the exact SC-88Pro waves. SC-8850 still
         // requires its native wave image above; the extensions differ.
+        // R02015367 is the SH7016's on-chip ROM. The reconstruction made before
+        // it was dumped still boots; listed second, the dump wins when both are
+        // present.
+        {romDevices(RomDevice::Sc8820), RomSlot::Internal, 0, 0x10000, baseLib::MD5("d1be6db8885cb9e56fe52cd587e9d639"),
+         "SH7016 boot", false},
         {romDevices(RomDevice::Sc8820), RomSlot::Internal, 0, 0x10000, baseLib::MD5("b03dc0c554fae77bb1782da4ccfadfbd"),
          "BAD_DUMP: reconstructed CPU ROM", false, true},
         {romDevices(RomDevice::Sc8820), RomSlot::Program, 0, 0x200000, baseLib::MD5("79f7d20691ef98b4408592e0e70132d5"),
@@ -622,26 +775,25 @@ namespace emu88Lib
         // three separate 1 MiB PCM mask ROMs. Five firmware revisions circulate, and
         // each one's H8/532 on-chip ROM belongs with its program ROM: the loader pairs
         // them by the revision number. 1.21 is the one hashed here and the preferred
-        // one; 1.20 shares its on-chip ROM, and 2.00 runs on the SC-155's. The others
-        // are catalogued from the SHA-256 digests.
+        // one; 1.20 shares its on-chip ROM, and 2.00 runs on the SC-155's.
         {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, baseLib::MD5("462cb3a2ce9e54f4e54a52f643931ffd"),
          "1.20/1.21, R15199778", false, false, false, {}, {}, 1},
         {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, baseLib::MD5("6b61186953b50d900e430ae6a996bda7"),
          "1.21, R15209363", false, false, false, {}, {}, 1},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, {}, "1.20, R15209337", false, false, false, {},
-         baseLib::SHA256("22ce6ca59e6332143b335525e81fab501ea6fccce4b7e2f3bfc2cc8bf6612ff6"), 1},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, {}, "2.00, R15199799", false, false, false, {},
-         baseLib::SHA256("24a65c97cdbaa847d6f59193523ce63c73394b4b693a6517ee79441f2fb8a3ee"), 2},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, {}, "2.00, R15209387", false, false, false, {},
-         baseLib::SHA256("f5dac35d450ab986570a209dff3816eec75cee669e161f54b51224b467dd0bcc"), 2},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, {}, "1.10, R15199736", false, false, false, {},
-         baseLib::SHA256("2fe88ec39f3ef4b1de8cdf74527419467975c47f7aacfcd07605e01d54bd89b5"), 3},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, {}, "1.10, R15209275", false, false, false, {},
-         baseLib::SHA256("ec064d6c4fc70ec990911089d966043cb819fba0e26e6f6afdd0a05e5301b91b"), 3},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, {}, "1.00, R15199748", false, false, false, {},
-         baseLib::SHA256("b4ecf44bc0520322b0d114d397951d3bf92ca6fa51d0d27b2407df58a6be2efe"), 4},
-        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, {}, "1.00, R15449258", false, false, false, {},
-         baseLib::SHA256("014e2e21ea30de7a1e4f1cdea14dd9a719960535e257a9e40e98dbb1a5870226"), 4},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, baseLib::MD5("181b86f1c5a81caa65b6cebbf7c2678b"),
+         "1.20, R15209337", false, false, false, {}, {}, 1},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, baseLib::MD5("6b74988a79c2a48239809f07a54175b3"),
+         "2.00, R15199799", false, false, false, {}, {}, 2},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, baseLib::MD5("d79cf9c9aa88416372cb0fd318f79beb"),
+         "2.00, R15209387", false, false, false, {}, {}, 2},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, baseLib::MD5("b301bfdaac9650ac97322f533396fdfb"),
+         "1.10, R15199736", false, false, false, {}, {}, 3},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, baseLib::MD5("c0f0c8c2ffcfaf9a56c7e0d2dd440857"),
+         "1.10, R15209275", false, false, false, {}, {}, 3},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Internal, 0, 0x8000, baseLib::MD5("c4e923344906aa630ab1b950720db386"),
+         "1.00, R15199748", false, false, false, {}, {}, 4},
+        {romDevices(RomDevice::Sc55Mk1), RomSlot::Program, 0, 0x40000, baseLib::MD5("7e90b34c777e2c5e1277ae559d959c26"),
+         "1.00, R15449258", false, false, false, {}, {}, 4},
         {romDevices(RomDevice::Sc55Mk1, RomDevice::Sc155), RomSlot::Wave, 0, 0x100000,
          baseLib::MD5("5f40d5297f47358ddea43b8d225874cc"), "R15209276", false},
         {romDevices(RomDevice::Sc55Mk1, RomDevice::Sc155), RomSlot::Wave, 1, 0x100000,
@@ -676,37 +828,37 @@ namespace emu88Lib
          baseLib::MD5("31883de733ad34858bfd262b8fcf2fb6"), "R15199827", false},
         {romDevices(RomDevice::Scb55), RomSlot::Program, 0, 0x40000, baseLib::MD5("89d8263a413326249c042da8bcd0fda1"),
          "R15279828", false},
-        // The RLP-3237's own program 2.01 and its single 16 Mbit wave ROM haven't been
-        // dumped here, so they are catalogued from the SHA-256 digests.
+        // The RLP-3237's own program 2.01 hasn't been dumped here, so it is catalogued
+        // from the SHA-256 digest.
         {romDevices(RomDevice::Rlp3237), RomSlot::Program, 0, 0x40000, {}, "2.01, R15209486", false, false, false, {},
          baseLib::SHA256("e0a3d6d9b05e82374a0d289901273ce560ce1ead86459c75f844158b32d204a9")},
-        {romDevices(RomDevice::Rlp3237), RomSlot::Wave, 0, 0x200000, {}, "R15279824", false, false, false, {},
-         baseLib::SHA256("dae2a8bc0fd3bcaf3f5e3ab6c4c6fd30e2663bf26ca17afe52924874c0afc4e2")},
+        {romDevices(RomDevice::Rlp3237), RomSlot::Wave, 0, 0x200000, baseLib::MD5("16c605f5c3e7c6870706b8b23dcca269"),
+         "R15279824", false},
         {romDevices(RomDevice::Sc155), RomSlot::Internal, 0, 0x8000, baseLib::MD5("6b74988a79c2a48239809f07a54175b3"),
          "R15199799", false},
         {romDevices(RomDevice::Sc155), RomSlot::Program, 0, 0x40000, baseLib::MD5("5c7c6ab34ef6da079b05a36fd23c9c91"),
          "SC-155 control", false},
 
         // -----------------------------------------------------------------
-        // NU-10B
+        // JV-1080
         // -----------------------------------------------------------------
         // The SH7034's on-chip boot ROM, the program ROM and the four PCM mask ROMs as raw
-        // dumps, which de-scramble like the SC-88's.
+        // dumps, which de-scramble like the SC-88's. The JV-2080 has the same four PCM ROMs.
         {romDevices(RomDevice::Nu10b), RomSlot::Internal, 0, 0x10000, baseLib::MD5("e81ac462597571c9cde1739e92c08da2"),
          "R00677323", false},
         {romDevices(RomDevice::Nu10b), RomSlot::Program, 0, 0x100000, baseLib::MD5("6a950fe278c88d33b3b60f936abcedca"),
          "R00678167", false},
-        {romDevices(RomDevice::Nu10b), RomSlot::Wave, 0, 0x200000, baseLib::MD5("3a2b61cf66ed3edc447a762accd5fc40"),
-         "PCM 1", false},
-        {romDevices(RomDevice::Nu10b), RomSlot::Wave, 1, 0x200000, baseLib::MD5("ab91066ef997237039655ad676195746"),
-         "PCM 2", false},
-        {romDevices(RomDevice::Nu10b), RomSlot::Wave, 2, 0x200000, baseLib::MD5("d42c1efacde5cff241e9e5be0d183d4e"),
-         "PCM 3", false},
-        {romDevices(RomDevice::Nu10b), RomSlot::Wave, 3, 0x200000, baseLib::MD5("f6448c563ce0df27d18bb59abc58ab72"),
-         "PCM 4", false},
+        {romDevices(RomDevice::Nu10b, RomDevice::Nu20b), RomSlot::Wave, 0, 0x200000,
+         baseLib::MD5("3a2b61cf66ed3edc447a762accd5fc40"), "PCM 1", false},
+        {romDevices(RomDevice::Nu10b, RomDevice::Nu20b), RomSlot::Wave, 1, 0x200000,
+         baseLib::MD5("ab91066ef997237039655ad676195746"), "PCM 2", false},
+        {romDevices(RomDevice::Nu10b, RomDevice::Nu20b), RomSlot::Wave, 2, 0x200000,
+         baseLib::MD5("d42c1efacde5cff241e9e5be0d183d4e"), "PCM 3", false},
+        {romDevices(RomDevice::Nu10b, RomDevice::Nu20b), RomSlot::Wave, 3, 0x200000,
+         baseLib::MD5("f6448c563ce0df27d18bb59abc58ab72"), "PCM 4", false},
 
         // -----------------------------------------------------------------
-        // MIIG5
+        // XV-3080
         // -----------------------------------------------------------------
         // The SH7042A's mask ROM, the program ROM and the wave image both XPs read, already
         // decoded - its header text is legible - and stamped "Ver001" and 1999-10-13.
@@ -716,6 +868,15 @@ namespace emu88Lib
          "1.11", false},
         {romDevices(RomDevice::Miig5), RomSlot::Wave, 0, 0x2000000, baseLib::MD5("54731f82ec7fba29baf8ad1ee043fb17"),
          "Ver001 1999-10-13, decoded", false},
+
+        // -----------------------------------------------------------------
+        // JV-2080
+        // -----------------------------------------------------------------
+        // Its own SH7034 boot ROM and the 2 MiB program ROM; the wave ROMs are the JV-1080's, above.
+        {romDevices(RomDevice::Nu20b), RomSlot::Internal, 0, 0x10000, baseLib::MD5("f7dea174bb8cf0ff7e996d810e7d4644"),
+         "SH7034 mask ROM", false},
+        {romDevices(RomDevice::Nu20b), RomSlot::Program, 0, 0x200000, baseLib::MD5("94272c536cec2e2d71f53cc05305030c"),
+         "1.02", false},
 
         // -----------------------------------------------------------------
     };
@@ -744,6 +905,10 @@ namespace emu88Lib
             return "Wave ROM";
         case RomSlot::Reverb:
             return "Reverb ROM";
+        case RomSlot::Disk:
+            return "System Disk";
+        case RomSlot::Font:
+            return "Character ROM";
         default:
             return "ROM";
         }
@@ -800,9 +965,19 @@ namespace emu88Lib
         case RomDevice::Sc155Mk2:
             return "SC-155mkII";
         case RomDevice::Nu10b:
-            return "NU-10B";
+            return "JV-1080";
         case RomDevice::Miig5:
-            return "MIIG5";
+            return "XV-3080";
+        case RomDevice::Nu20b:
+            return "JV-2080";
+        case RomDevice::Mv30:
+            return "MV-30";
+        case RomDevice::Sk88Pro:
+            return "SK-88Pro";
+        case RomDevice::Sc880:
+            return "SC-880";
+        case RomDevice::ProE:
+            return "PRO-E";
         default:
             return "unknown";
         }

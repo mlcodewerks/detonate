@@ -43,7 +43,7 @@ static void check_frame(host &app)
     check(visible > 1000 && toolbar > 100, "Missing UI/font pixels or inverted GL framebuffer");
     check(error() == GL_NO_ERROR, "OpenGL error while rendering the core");
 
-    for (const auto size : {std::pair{640, 640}, std::pair{1600, 600}})
+    for (const auto size : {std::pair{640, 640}, std::pair{800, 300}})
     {
         check(SDL_SetWindowSize(app.window, size.first, size.second), "Resize window");
         SDL_PumpEvents();

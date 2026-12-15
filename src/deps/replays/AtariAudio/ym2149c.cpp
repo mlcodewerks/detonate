@@ -1,6 +1,6 @@
 //----------------------------------------------------------
 //
-//	AtariAudio 1.26
+//	AtariAudio 1.31
 //	Small & accurate ATARI-ST audio emulation
 //	by Arnaud Carré aka Leonard/Oxygene (@leonard_coder)
 //
@@ -9,17 +9,36 @@
 #include "ym2149c.h"
 #include "ym2149_tables.h"
 
-void	Ym2149c::Reset(uint32_t hostReplayRate, uint32_t ymClock)
+static uint32_t sRndSeed = 1;
+// this rnd func is only used at init time to randomize the square oscillator state
+// (it's *not* the ym2149 noise RNG)
+uint16_t stdLibRand()
 {
+	sRndSeed = sRndSeed*214013+2531011;
+	return uint16_t((sRndSeed >> 16) & 0x7fff);
+}
+
+void	Ym2149c::Reset(uint32_t hostReplayRate, uint32_t ymClock, bool predictibleYm2149State)
+{
+
+	if (predictibleYm2149State)
+		m_toneEdges = 0;
+	else
+		m_toneEdges = (stdLibRand()&((1<<10)|(1<<5)|(1<<0)))*0x1f;		// YM internal edge state are un-predictable
+
 	for (int v = 0; v < 3; v++)
 	{
 		m_toneCounter[v] = 0;
 		m_tonePeriod[v] = 0;
 		m_edgeNeedReset[v] = false;
 	}
+	m_envCounter = 0;
+	m_noiseCounter = 0;
+	m_envPeriod = 0;
+	m_noisePeriod = 0;
+	m_currentNoiseMask = ~0;
+
 	MuteVoices(0);	// do not mute anything
-	// Fixed initial oscillator phase makes independent instances and seeks reproducible.
-	m_toneEdges = (41 & ((1<<10)|(1<<5)|(1<<0))) * 0x1f;
 	m_insideTimerIrq = false;
 	m_hostReplayRate = hostReplayRate;
 	// operate at original YM freq divided by 8 (so 250Khz, as nothing runs faster in the chip)
@@ -135,7 +154,7 @@ Ym2149c::Level Ym2149c::Tick()
 {
 
 	// three voices at same time
-	const uint32_t vmask = (m_toneEdges | m_toneMask) & (m_currentNoiseMask | m_noiseMask);
+	uint32_t vmask = (m_toneEdges | m_toneMask) & (m_currentNoiseMask | m_noiseMask);
 
 	// update internal state
 	for (int v = 0; v < 3; v++)
@@ -146,6 +165,8 @@ Ym2149c::Level Ym2149c::Tick()
 			m_toneEdges ^= 0x1f<<(v*5);
 			m_toneCounter[v] = 0;
 		}
+		if ( 0 == m_tonePeriod[v])			// at highest rate, consider edge always 1 (classic STF sample sound mode)
+			vmask |= 0x1f<<(v*5);
 	}
 
 	m_envCounter++;

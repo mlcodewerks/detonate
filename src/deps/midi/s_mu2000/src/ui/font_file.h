@@ -14,7 +14,7 @@
 
 #include "imgui.h"
 
-#include "ui/lang.h"      // get_lang(), so an English UI skips the merge below
+#include "ui/lang.h"
 
 #include <cstddef>
 #include "font_check.h"
@@ -67,6 +67,9 @@ static const char *const cjk_families[] = {
 // on read, so a weight attribute can neither select nor verify a bold. A family
 // with no bold name resolves to its regular file, which the panel then draws at
 // the bold slots -- no worse than a machine without Japanese.
+
+inline constexpr ImWchar cjk_fullwidth_ranges[] = { 0xFF00, 0xFFEF, 0 };
+inline constexpr ImWchar cjk_english_ranges[] = { 0x20, 0xFF, 0xFF00, 0xFFEF, 0 };
 
 #if defined(_WIN32)
 
@@ -198,26 +201,16 @@ static float cjk_em_scale(const unsigned char *d, size_t n, size_t off)
 	return k >= 0.5f && k <= 2.0f ? k : 1.0f;
 }
 
-// One GetFontData call; only the data call below differs between toolchains.
+// One GetFontData call. The size is the plain DWORD cjBuffer of the header's own
+// declaration -- wingdi.h spells it that way in every SDK generation and in
+// MinGW, so the call takes it by value and there is nothing to switch on here.
 static bool cjk_get_font_bytes(HDC dc, DWORD tag, std::vector<unsigned char> &data)
 {
 	const DWORD size = GetFontData(dc, tag, 0, nullptr, 0);
 	if (!size || size == DWORD(GDI_ERROR))
 		return false;
 	data.resize(size);
-	// The two toolchains disagree here and getting it wrong is a
-	// runtime memory error rather than a compile error: the SDK says
-	// LPDWORD, MinGW's wingdi.h says DWORD. Each is therefore called
-	// the way its own header declares it, and the two must not be
-	// "tidied" into one.
-#if defined(__MINGW32__)
 	const bool ok = GetFontData(dc, tag, 0, data.data(), DWORD(data.size())) != GDI_ERROR;
-#else
-	DWORD want = DWORD(data.size());
-	const bool ok = GetFontData(dc, tag, 0, data.data(), &want) != GDI_ERROR;
-	if (ok)
-		data.resize(want);
-#endif
 	if (!ok)
 		data.clear();
 	return ok;
@@ -323,17 +316,49 @@ inline void cjk_offers(bool bold, std::vector<face_offer> &out)
 // move. One deliberate fork, documented here, not drift: the panel cannot use
 // files at all (its bold must pair with its regular), the editors never needed
 // anything else.
+// The font directory of the Windows that is running. Not "C:\\Windows\\Fonts":
+// Windows can live on any drive, and on a dual-boot machine C: may hold another
+// Windows whose files this one cannot read (reported on Windows 8.1 running from
+// E: with Windows 10 on C: -- the file "existed" and then would not open).
+inline std::string windows_font_dir()
+{
+	char dir[MAX_PATH] = {};
+	const UINT n = GetWindowsDirectoryA(dir, sizeof(dir));
+	if (n == 0 || n >= sizeof(dir))
+		return {};
+	return std::string(dir) + "\\Fonts\\";
+}
+
+// Can the file actually be opened and read? Existing is not enough (see above),
+// and a file handed to ImGui that then fails to load is an assertion there.
+inline bool font_file_readable(const std::string &path)
+{
+	const HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	char head[4];
+	DWORD got = 0;
+	const bool ok = ReadFile(h, head, sizeof(head), &got, nullptr) && got == sizeof(head);
+	CloseHandle(h);
+	return ok;
+}
+
 inline ImFont *add_cjk_editor_font(ImFontAtlas *atlas, float px = 16.0f)
 {
-	static const char *const FILES[] = {
-		"C:\\Windows\\Fonts\\YuGothM.ttc",
-		"C:\\Windows\\Fonts\\meiryo.ttc",
-		"C:\\Windows\\Fonts\\msgothic.ttc",
-	};
-	for (const char *path : FILES) {
-		if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES)
+	static const char *const FILES[] = { "YuGothM.ttc", "meiryo.ttc", "msgothic.ttc" };
+	// A font that will not load must never take the program down: ImGui's default
+	// is to treat it as a programming error and assert. Ask it not to, and fall
+	// through to the next file, then to the built-in font.
+	ImFontConfig cfg;
+	cfg.Flags |= ImFontFlags_NoLoadError;
+	cfg.GlyphRanges = ui::show_english() ? cjk_english_ranges : atlas->GetGlyphRangesJapanese();
+	const std::string dir = windows_font_dir();
+	for (const char *name : FILES) {
+		const std::string path = dir + name;
+		if (dir.empty() || !font_file_readable(path))
 			continue;
-		if (ImFont *font = atlas->AddFontFromFileTTF(path, px))
+		if (ImFont *font = atlas->AddFontFromFileTTF(path.c_str(), px, &cfg))
 			return font;
 	}
 	return atlas->AddFontDefault();
@@ -700,6 +725,7 @@ inline ImFont *add_cjk_font(ImFontAtlas *atlas, float px = 16.0f, bool bold = fa
 		ImFontConfig cfg;
 		cfg.FontDataOwnedByAtlas = false;
 		cfg.FontNo = face;             // which face of a TTC; 0 for a lone font
+		cfg.GlyphRanges = ui::show_english() ? cjk_english_ranges : atlas->GetGlyphRangesJapanese();
 		if (ImFont *font = atlas->AddFontFromMemoryTTF(
 		        const_cast<void *>(data), int(bytes), px, &cfg))
 			return font;
@@ -717,11 +743,7 @@ inline ImFont *add_cjk_font(ImFontAtlas *atlas, float px = 16.0f, bool bold = fa
 // choose, and either choice loses: the CJK-only face draws the English labels
 // as nothing, and a Latin face leaves （） and the kanji as tofu.
 //
-// Which glyphs to bring across. MergeMode rasterises every glyph in the range
-// it is handed, so English asks for much less: overview.cpp formats its
-// parameter captions with fullwidth parentheses whatever the language, and
-// Halfwidth and Fullwidth Forms covers those. Japanese mode gets the standard
-// Japanese range, for the kana and kanji.
+// English needs fullwidth punctuation; Japanese is merged when selected.
 inline ImFont *add_cjk_ui_font(ImFontAtlas *atlas, float px = 16.0f, bool bold = false)
 {
 	ImFont *primary = add_cjk_font(atlas, px, bold);
@@ -736,16 +758,37 @@ inline ImFont *add_cjk_ui_font(ImFontAtlas *atlas, float px = 16.0f, bool bold =
 	const void *extra = cjk_japanese_only_data(bytes, face, em);
 	if (!extra)
 		return primary;
-	static ImWchar fullwidth[] = { 0xFF00, 0xFFEF, 0 };
 	ImFontConfig cfg;
 	cfg.FontDataOwnedByAtlas = false;
 	cfg.FontNo = face;
 	cfg.MergeMode = true;            // into the font added just above
-	cfg.GlyphRanges = ui::show_english() ? fullwidth
-	                                    : atlas->GetGlyphRangesJapanese();
+	cfg.GlyphRanges = ui::show_english() ? cjk_fullwidth_ranges : atlas->GetGlyphRangesJapanese();
 	atlas->AddFontFromMemoryTTF(const_cast<void *>(extra), int(bytes), px, &cfg);
 #endif
 	return primary;
+}
+
+// Call before NewFrame. Existing windows keep their fonts when language changes.
+inline void ensure_cjk_ui_fonts(ImFontAtlas *atlas)
+{
+	if (ui::show_english()) return;
+	std::vector<ImFontConfig> pending;
+	for (const auto &source : atlas->Sources) {
+		if (source.GlyphRanges != cjk_fullwidth_ranges && source.GlyphRanges != cjk_english_ranges) continue;
+		bool merged = false;
+		for (const auto &other : atlas->Sources)
+			merged |= other.DstFont == source.DstFont && other.GlyphRanges == atlas->GetGlyphRangesJapanese();
+		if (!merged) pending.push_back(source);
+	}
+	for (const auto &source : pending) {
+		ImFontConfig cfg;
+		cfg.FontDataOwnedByAtlas = false;
+		cfg.FontNo = source.FontNo;
+		cfg.MergeMode = true;
+		cfg.DstFont = source.DstFont;
+		cfg.GlyphRanges = atlas->GetGlyphRangesJapanese();
+		atlas->AddFontFromMemoryTTF(source.FontData, source.FontDataSize, source.SizePixels, &cfg);
+	}
 }
 
 #endif // S_MU2000_UI_FONT_FILE_H

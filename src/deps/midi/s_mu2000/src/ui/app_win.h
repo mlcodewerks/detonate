@@ -29,9 +29,7 @@ std::string settings_file_path();
 class win_app : public app
 {
 public:
-	win_app(bridge &b, midi_in *mi,
-	        midi_out &tha, midi_out &thb, midi_out &muo)
-	    : app(b, mi, tha, thb, muo) {}
+	explicit win_app(bridge &b) : app(b) {}
 
 	HWND hwnd = nullptr;             // set at WM_CREATE, for message boxes
 	// 描画の外で行う仕事（app::defer_outside_paint）。WM_APP_DEFERRED を受けた wnd_proc が実行する
@@ -89,6 +87,10 @@ public:
 		                                       UI_TEXT(dlg_all_files, "All files"), "*.*");
 		return win_open_file(hwnd, title.c_str(), filter.c_str(), L"img");
 	}
+	std::string ask_card_folder_path() override
+	{
+		return win_pick_folder(hwnd, to_wide(UI_TEXT(dlg_card_folder, "Folder to use as the SmartMedia")).c_str());
+	}
 	std::string ask_card_save_path() override
 	{
 		const std::wstring title = to_wide(UI_TEXT(dlg_card_save, "Where to save the new SmartMedia image"));
@@ -139,14 +141,14 @@ public:
 	}
 	void say_audio_opened(bool) override
 	{
-		std::printf("音声の出口: %s\n%s\n", out->device_name().c_str(),
+		std::printf(CLI_T("Audio output: %s\n%s\n", "音声の出口: %s\n%s\n"), out->device_name().c_str(),
 		            out->format_line().c_str());
 	}
 	void say_audio_running() override
 	{
-		std::printf("鳴らしている（待ち時間 %.1f ms、MMCSS %s）\n",
+		std::printf(CLI_T("Playing (latency %.1f ms, MMCSS %s)\n", "鳴らしている（待ち時間 %.1f ms、MMCSS %s）\n"),
 		            1000.0 * out->buffer_frames() / AUDIO_RATE,
-		            out->mmcss() ? "登録できた" : "登録できない（途切れやすい）");
+		            out->mmcss() ? CLI_T("registered", "登録できた") : CLI_T("not registered (may drop out)", "登録できない（途切れやすい）"));
 	}
 	u64 audio_drops() override { return out->late(); }
 };

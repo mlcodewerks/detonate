@@ -33,6 +33,9 @@
 #include "ExternalFilter.h"
 #include "Filter.h"
 #include "Voice.h"
+#include "Limiter.h"
+#include "Noise.h"
+
 #include "State.h"
 
 namespace reSIDfp
@@ -85,6 +88,8 @@ private:
 
     /// SID voices
     Voice voice[3];
+
+    Noise m_noise;
 
     /// Used to amplify the output by x/2 to get an adequate playback volume
     int scaleFactor;
@@ -174,6 +179,9 @@ private:
         SampleI32 exFiltInput = { static_cast<int32_t>(filtOutput.left) + INT16_MIN, static_cast<int32_t>(filtOutput.right) + INT16_MIN };
         return externalFilter.clock(exFiltInput);
     }
+
+    /// scale and limit output
+    RESIDFP_INLINE SampleI16 getOutput();
 
 private:
     SID(const SID&) = delete;
@@ -355,11 +363,6 @@ public:
     void enableFilter(bool enable);
 
     /**
-     * Enable/disable old caps (2200pF) for 6581 model.
-     */
-    void enableOld6581caps(bool enable);
-
-    /**
      * Set paddle coordinates.
      */
     void setPaddle(uint8_t x, uint8_t y);
@@ -380,6 +383,21 @@ public:
     void setDCBRes(double res);
 
     void surround(bool enabled);
+
+    /**
+     * Set caps for 6581 model.
+     */
+    void set6581caps(CapsType type);
+
+    /**
+     * Set strong P+S for 6581 model.
+     */
+    void enableStrongPS(bool enable);
+
+    /*
+     * Set the background noise level.
+     */
+    void setNoiseLevel(int level);
 };
 
 } // namespace reSIDfp
@@ -392,6 +410,17 @@ public:
 
 namespace reSIDfp
 {
+
+RESIDFP_INLINE
+SampleI16 SID::getOutput()
+{
+    const SampleI32 out = resampler->output();
+    const int32_t noise = m_noise.output();
+    return {
+        Limiter::softClip((scaleFactor * out.left) / 2 + noise),
+        Limiter::softClip((scaleFactor * out.right) / 2 + noise)
+    };
+}
 
 RESIDFP_INLINE
 void SID::ageBusValue(int n)
@@ -430,7 +459,7 @@ int SID::clock(unsigned int cycles, SampleI16* buf)
                 SampleI32 output = clockFilt();
                 if (unlikely(resampler->input(output)))
                 {
-                    buf[s++] = resampler->getOutput(scaleFactor);
+                    buf[s++] = getOutput();
                 }
             }
 
@@ -471,7 +500,7 @@ int SID::clock(SampleI16* buf, int bufSize)
                 SampleI32 output = clockFilt();
                 if (unlikely(resampler->input(output)))
                 {
-                    buf[s++] = resampler->getOutput(scaleFactor);
+                    buf[s++] = getOutput();
                     if (unlikely(s == bufSize))
                     {
                         break;

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdio>
+#include <dispatch/dispatch.h>
 #include <string>
 
 #include "app.h"
@@ -27,9 +28,25 @@ class gui_app : public app
 {
 public:
 	// mi is MIDI IN A-D, mu2000::MIDI_PORTS of them
-	gui_app(bridge &b, midi_in *mi,
-	        midi_out &tha, midi_out &thb, midi_out &muo)
-	    : app(b, mi, tha, thb, muo) {}
+	explicit gui_app(bridge &b) : app(b) {}
+
+	// Work the frame asked for, answered once the turn that drew has finished.
+	// The base class drains its queue at the top of paint_main(), which is between
+	// the panel's NewFrame() and Render(): a nested modal there ([alert runModal]
+	// pumps the run loop) has the timer paint again inside it, and the next
+	// NewFrame() then finds the previous frame unended and asserts "Forgot to call
+	// Render() or EndFrame()". Windows posts a message for the same reason, and the
+	// main queue is its equivalent here.
+	void defer_outside_paint(std::function<void()> f) override
+	{
+		auto *work = new std::function<void()>(std::move(f));
+		dispatch_async_f(dispatch_get_main_queue(), work, [](void *p) {
+			std::function<void()> *fn = static_cast<std::function<void()> *>(p);
+			auto call = std::move(*fn);
+			delete fn;
+			call();
+		});
+	}
 
 	// ---- ui::app hooks: file dialogs, confirmations and error display are
 	// AppKit's business, everything they decide is shared
@@ -45,6 +62,10 @@ public:
 	std::string ask_card_open_path() override
 	{
 		return open_file_panel(UI_TEXT(dlg_card_open, "Insert a SmartMedia image"), "img");
+	}
+	std::string ask_card_folder_path() override
+	{
+		return pick_folder_panel(UI_TEXT(dlg_card_folder, "Folder to use as the SmartMedia"));
 	}
 	std::string ask_card_save_path() override
 	{
@@ -82,7 +103,8 @@ public:
 
 	void print_audio_details() override
 	{
-		std::printf("独り占め: %s\n", out->exclusive() ? "取れた" : "取れなかった");
+		std::printf(CLI_T("Exclusive use: %s\n", "独り占め: %s\n"),
+		            out->exclusive() ? CLI_T("taken", "取れた") : CLI_T("not taken", "取れなかった"));
 	}
 
 	// ---- the window-system shell (ui::app::run drives these)
@@ -98,22 +120,29 @@ public:
 	// (start_audio, on the boot thread)
 	void make_audio() override
 	{
+		// Both devices, like app_ios.h and the other front ends: without the
+		// input object choose_ain() returned on its first line and the A/D INPUT
+		// menu did nothing at all on macOS. Static for the same reason dev_out
+		// is - the render block and the input tap hold their impl raw.
 		static audio_out dev_out;
+		static audio_in dev_in;
 		out = &dev_out;
+		ain = &dev_in;
 	}
 	void say_audio_opened(bool exclusive) override
 	{
-		std::printf("音声の出口: %s\n", out->device_name().c_str());
+		std::printf(CLI_T("Audio output: %s\n", "音声の出口: %s\n"), out->device_name().c_str());
 		// Hog mode is a request, not a guarantee: something else may hold it
 		if (exclusive)
-			std::printf("独り占め: %s\n", out->exclusive() ? "取れた" : "取れなかった");
+			std::printf(CLI_T("Exclusive use: %s\n", "独り占め: %s\n"),
+			            out->exclusive() ? CLI_T("taken", "取れた") : CLI_T("not taken", "取れなかった"));
 	}
 	void say_audio_running() override
 	{
-		std::printf("鳴らしている（待ち時間 %.1f ms、%s）\n",
+		std::printf(CLI_T("Playing (latency %.1f ms, %s)\n", "鳴らしている（待ち時間 %.1f ms、%s）\n"),
 		            1000.0 * out->buffer_frames() / AUDIO_RATE,
-		            out->mmcss() ? "CoreAudio の実時間スレッド"
-		                         : "実時間スレッドを取れていない（途切れやすい）");
+		            out->mmcss() ? CLI_T("CoreAudio real-time thread", "CoreAudio の実時間スレッド")
+		                         : CLI_T("no real-time thread (may drop out)", "実時間スレッドを取れていない（途切れやすい）"));
 	}
 	// starved() counts what Windows calls late()
 	u64 audio_drops() override { return out->starved(); }

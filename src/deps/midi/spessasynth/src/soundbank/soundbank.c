@@ -11,15 +11,16 @@
 #include "spessasynth/soundbank/soundbank.h"
 #include "spessasynth/utils/indexed_byte_array.h"
 #endif
+#include "modulator_curve.h"
 
 /* ── Generator limits table ──────────────────────────────────────────────── */
 
 const SS_GeneratorLimit SS_GENERATOR_LIMITS[SS_GEN_COUNT] = {
-	/* 0  startAddrsOffset           */ { 0, 32767, 0, 1 },
+	/* 0  startAddrsOffset           */ { -32768, 32767, 0, 1 },
 	/* 1  endAddrOffset              */ { -32768, 32767, 0, 1 },
 	/* 2  startloopAddrsOffset       */ { -32768, 32767, 0, 1 },
 	/* 3  endloopAddrsOffset         */ { -32768, 32767, 0, 1 },
-	/* 4  startAddrsCoarseOffset     */ { 0, 32767, 0, 1 },
+	/* 4  startAddrsCoarseOffset     */ { -32768, 32767, 0, 1 },
 	/* 5  modLfoToPitch              */ { -12000, 12000, 0, 2 },
 	/* 6  vibLfoToPitch              */ { -12000, 12000, 0, 2 },
 	/* 7  modEnvToPitch              */ { -12000, 12000, 0, 2 },
@@ -36,21 +37,21 @@ const SS_GeneratorLimit SS_GENERATOR_LIMITS[SS_GEN_COUNT] = {
 	/* 18 unused2                    */ { 0, 0, 0, 0 },
 	/* 19 unused3                    */ { 0, 0, 0, 0 },
 	/* 20 unused4                    */ { 0, 0, 0, 0 },
-	/* 21 delayModLFO                */ { -12000, 5000, -12000, 2 },
+	/* 21 delayModLFO                */ { -32768, 5000, -12000, 2 },
 	/* 22 freqModLFO                 */ { -16000, 4500, 0, 4 },
-	/* 23 delayVibLFO                */ { -12000, 5000, -12000, 2 },
+	/* 23 delayVibLFO                */ { -32768, 5000, -12000, 2 },
 	/* 24 freqVibLFO                 */ { -16000, 4500, 0, 4 },
-	/* 25 delayModEnv                */ { -32768, 5000, -32768, 2 },
-	/* 26 attackModEnv               */ { -32768, 8000, -32768, 2 },
-	/* 27 holdModEnv                 */ { -12000, 5000, -12000, 2 },
+	/* 25 delayModEnv                */ { -32768, 5000, -12000, 2 },
+	/* 26 attackModEnv               */ { -32768, 8000, -12000, 2 },
+	/* 27 holdModEnv                 */ { -32768, 5000, -12000, 2 },
 	/* 28 decayModEnv                */ { -12000, 8000, -12000, 2 },
 	/* 29 sustainModEnv              */ { 0, 1000, 0, 1 },
 	/* 30 releaseModEnv              */ { -12000, 8000, -12000, 2 },
 	/* 31 keyNumToModEnvHold         */ { -1200, 1200, 0, 1 },
 	/* 32 keyNumToModEnvDecay        */ { -1200, 1200, 0, 1 },
-	/* 33 delayVolEnv                */ { -12000, 5000, -12000, 2 },
-	/* 34 attackVolEnv               */ { -12000, 8000, -12000, 2 },
-	/* 35 holdVolEnv                 */ { -12000, 5000, -12000, 2 },
+	/* 33 delayVolEnv                */ { -32768, 5000, -12000, 2 },
+	/* 34 attackVolEnv               */ { -32768, 8000, -12000, 2 },
+	/* 35 holdVolEnv                 */ { -32768, 5000, -12000, 2 },
 	/* 36 decayVolEnv                */ { -12000, 8000, -12000, 2 },
 	/* 37 sustainVolEnv              */ { 0, 1440, 0, 1 },
 	/* 38 releaseVolEnv              */ { -12000, 8000, -12000, 2 },
@@ -69,19 +70,45 @@ const SS_GeneratorLimit SS_GENERATOR_LIMITS[SS_GEN_COUNT] = {
 	/* 51 coarseTune                 */ { -120, 120, 0, 1 },
 	/* 52 fineTune                   */ { -12700, 12700, 0, 1 },
 	/* 53 sampleID                   */ { 0, 32767, 0, 0 },
-	/* 54 sampleModes                */ { 0, 3, 0, 0 },
+	/* 54 sampleModes                */ { 0, 4, 0, 0 },
 	/* 55 reserved3                  */ { 0, 0, 0, 0 },
 	/* 56 scaleTuning                */ { 0, 1200, 100, 1 },
 	/* 57 exclusiveClass             */ { 0, 32767, 0, 0 },
 	/* 58 overridingRootKey          */ { -1, 127, -1, 0 },
 	/* 59 unused5                    */ { 0, 0, 0, 0 },
 	/* 60 endOper                    */ { 0, 0, 0, 0 },
-	/* 61 amplitude (non-std)              */ { -1000, 1000, 0, 1 },
-	/* 62 vibLfoRate (non-std)             */ { -1000, 1000, 0, 1 },
-	/* 63 vibLfoAmplitudeDepth (non-std)   */ { 0, 1000, 0, 1 },
-	/* 64 vibLfoToFilterFc (non-std)       */ { -12000, 12000, 0, 2 },
-	/* 65 modLfoRate (non-std)             */ { -1000, 1000, 0, 1 },
-	/* 66 modLfoAmplitudeDepth (non-std)   */ { 0, 1000, 0, 1 },
+	/* 61 filterType               */ { 0, 4, 0, 0 },
+	/* 62 maxFilterFc              */ { 1500, 13500, 13500, 2 },
+	/* 63 filterQOffset            */ { -960, 960, 0, 1 },
+	/* 64 vibLfoToFilterFc         */ { -12000, 12000, 0, 2 },
+	/* 65 vibLfoToVolume           */ { -960, 960, 0, 1 },
+	/* 66 modLfoToAmplitude        */ { -1000, 1000, 0, 1 },
+	/* SFe generators (67 onward match upstream) */
+	/* 67 vibLfoToAmplitude        */ { -1000, 1000, 0, 1 },
+	/* 68 fadeModLFO               */ { -32768, 5000, -32768, 2 },
+	/* 69 fadeVibLFO               */ { -32768, 5000, -32768, 2 },
+	/* 70 modLfoWaveform           */ { 0, 3, 0, 0 },
+	/* 71 vibLfoWaveform           */ { 0, 3, 0, 0 },
+	/* 72 modLfoStartPhase         */ { 0, 360, 0, 1 },
+	/* 73 vibLfoStartPhase         */ { 0, 360, 0, 1 },
+	/* 74 modEnv2ToPitch           */ { -12000, 12000, 0, 2 },
+	/* 75 modEnv2ToFilterFc        */ { -12000, 12000, 0, 2 },
+	/* 76 delayModEnv2             */ { -32768, 5000, -32768, 2 },
+	/* 77 attackModEnv2            */ { -32768, 8000, -32768, 2 },
+	/* 78 holdModEnv2              */ { -32768, 5000, -32768, 2 },
+	/* 79 decayModEnv2             */ { -12000, 8000, -12000, 2 },
+	/* 80 sustainModEnv2           */ { 0, 1000, 0, 1 },
+	/* 81 releaseModEnv2           */ { -12000, 8000, -12000, 2 },
+	/* 82 keyNumToModEnv2Hold      */ { -1200, 1200, 0, 1 },
+	/* 83 keyNumToModEnv2Decay     */ { -1200, 1200, 0, 1 },
+	/* 84 decay2VolEnv             */ { -12000, 8000, -12000, 2 },
+	/* 85 sustain2VolEnv           */ { -1440, 1440, 0, 1 },
+	/* 86 gain                     */ { -1440, 1440, 0, 1 },
+	/* 87 delayVoice               */ { -32768, 5000, -32768, 2 },
+	/* 88 ignoreNoteOff            */ { 0, 1, 0, 0 },
+	/* 89 variationEffectsSend     */ { 0, 1000, 0, 1 },
+	/* 90 instrumentMSB (SFe-only; full 0..65535 needs wider storage) */ { 0, 32767, 0, 0 },
+	/* 91 sampleIDMSB (SFe-only)   */ { 0, 32767, 0, 0 },
 };
 
 int16_t ss_generator_clamp(SS_GeneratorType type, int16_t value) {
@@ -129,144 +156,90 @@ SS_Modulator ss_modulator_copy(const SS_Modulator *src) {
 #define DEFAULT_ATTENUATION_MOD_AMOUNT 960
 #define DEFAULT_ATTENUATION_MOD_CURVE_TYPE SS_MODCURVE_CONCAVE
 
+/* SFe custom curves for the envelope-time controllers (CC 72/73/75). The x
+ * values are the center-max source values of the CC numbers; generated from
+ * upstream's ATTACK_TIME_CURVE / DECAY_RELEASE_TIME_CURVE point tables. */
+static const SS_CurvePoint ATTACK_TIME_POINTS[] = {
+	{ 0, 0 }, { 8192, 8192 }, { 8842, 8192 }, { 8972, 8260 }, { 9232, 8453 },
+	{ 9492, 8661 }, { 9882, 8988 }, { 10403, 9444 }, { 11183, 10149 },
+	{ 12223, 11112 }, { 13523, 12337 }, { 15344, 14075 }, { 16384, 15074 },
+};
+static const SS_CurvePoint DECAY_RELEASE_POINTS[] = {
+	{ 0, 0 }, { 6528, 7117 }, { 7424, 7758 }, { 8192, 8192 }, { 8322, 8265 },
+	{ 8452, 8356 }, { 8712, 8539 }, { 8972, 8724 }, { 9232, 8912 },
+	{ 9492, 9103 }, { 9752, 9295 }, { 10012, 9491 }, { 10273, 9688 },
+	{ 10533, 9889 }, { 10793, 10091 }, { 11053, 10296 }, { 11313, 10503 },
+	{ 11573, 10713 }, { 11833, 10925 }, { 12093, 11140 }, { 12353, 11357 },
+	{ 12613, 11577 }, { 12873, 11799 }, { 13133, 12024 }, { 13393, 12251 },
+	{ 13653, 12482 }, { 13913, 12715 }, { 14173, 12950 }, { 14434, 13189 },
+	{ 14694, 13431 }, { 14954, 13675 }, { 15214, 13922 }, { 15474, 14172 },
+	{ 15734, 14426 }, { 15994, 14682 }, { 16254, 14941 }, { 16384, 15074 },
+};
+static const SS_CustomCurve ATTACK_TIME_CURVE = {
+	ATTACK_TIME_POINTS, sizeof(ATTACK_TIME_POINTS) / sizeof(ATTACK_TIME_POINTS[0])
+};
+static const SS_CustomCurve DECAY_RELEASE_TIME_CURVE = {
+	DECAY_RELEASE_POINTS, sizeof(DECAY_RELEASE_POINTS) / sizeof(DECAY_RELEASE_POINTS[0])
+};
+
+/* Envelope-time modulator: bipolar CC through a custom curve, amount 9600. */
+#define ENV_MOD(cc, dest, curve) \
+	{ MODSRC(SS_MODCURVE_CUSTOM, true, false, true, (cc)), 0x0, (dest), 9600, 0, \
+	  0, false, false, false, (curve), NULL }
+
 const SS_Modulator SS_DEFAULT_MODULATORS[] = {
-	/* 1. Velocity -> Attenuation */
+	/* ── SoundFont 2 default modulators ── */
+	/* Velocity -> Attenuation */
 	MODULATOR(
-	MODSRC(
-	DEFAULT_ATTENUATION_MOD_CURVE_TYPE,
-	false,
-	true,
-	false,
-	SS_MODSRC_NOTE_ON_VELOCITY),
-	0x0,
-	SS_GEN_INITIAL_ATTENUATION,
-	DEFAULT_ATTENUATION_MOD_AMOUNT,
-	0),
+	MODSRC(DEFAULT_ATTENUATION_MOD_CURVE_TYPE, false, true, false, SS_MODSRC_NOTE_ON_VELOCITY),
+	0x0, SS_GEN_INITIAL_ATTENUATION, DEFAULT_ATTENUATION_MOD_AMOUNT, 0),
 
-	/* 2. Mod Wheel -> Vibrato */
-	MODULATOR(0x0081, 0x0, SS_GEN_VIB_LFO_TO_PITCH, 50, 0),
+	/* Mod Wheel -> Vibrato, scaled by the RPN 5 modulation depth range. */
+	MODULATOR(0x0081, 0x0011, SS_GEN_VIB_LFO_TO_PITCH, 1600, 0),
 
-	/* 3. Volume -> Attenuation */
+	/* Volume -> Attenuation */
 	MODULATOR(
-	MODSRC(
-	DEFAULT_ATTENUATION_MOD_CURVE_TYPE,
-	false,
-	true,
-	true,
-	SS_MIDCON_MAIN_VOLUME),
-	0x0,
-	SS_GEN_INITIAL_ATTENUATION,
-	DEFAULT_ATTENUATION_MOD_AMOUNT,
-	0),
+	MODSRC(DEFAULT_ATTENUATION_MOD_CURVE_TYPE, false, true, true, SS_MIDCON_MAIN_VOLUME),
+	0x0, SS_GEN_INITIAL_ATTENUATION, DEFAULT_ATTENUATION_MOD_AMOUNT, 0),
 
-	/* 4. Channel pressure -> Vibrato */
-	MODULATOR(0x000d, 0x0, SS_GEN_VIB_LFO_TO_PITCH, 50, 0),
-
-	/* 5. Pitch wheel -> Tuning */
+	/* Pitch wheel -> Tuning */
 	MODULATOR(0x020e, 0x0010, SS_GEN_FINE_TUNE, 12700, 0),
 
-	/* 6. Pan -> Pan */
-	/* Amount is 500, not 1000, see SpessaSynth#59 */
+	/* Pan -> Pan (amount 500, see SpessaSynth#59) */
 	MODULATOR(0x028a, 0x0, SS_GEN_PAN, 500, 0),
 
-	/* 7. Expression -> Attenuation */
+	/* Expression -> Attenuation */
 	MODULATOR(
-	MODSRC(
-	DEFAULT_ATTENUATION_MOD_CURVE_TYPE,
-	false,
-	true,
-	true,
-	SS_MIDCON_EXPRESSION),
-	0x0,
-	SS_GEN_INITIAL_ATTENUATION,
-	DEFAULT_ATTENUATION_MOD_AMOUNT,
-	0),
+	MODSRC(DEFAULT_ATTENUATION_MOD_CURVE_TYPE, false, true, true, SS_MIDCON_EXPRESSION),
+	0x0, SS_GEN_INITIAL_ATTENUATION, DEFAULT_ATTENUATION_MOD_AMOUNT, 0),
 
-	/* 8. Reverb effects to send */
-	MODULATOR(0x00db, 0x0, SS_GEN_REVERB_EFFECTS_SEND, 200, 0),
+	/* Reverb / chorus sends: the bank model uses the full 0-1000 range. */
+	MODULATOR(0x00db, 0x0, SS_GEN_REVERB_EFFECTS_SEND, 1000, 0),
+	MODULATOR(0x00dd, 0x0, SS_GEN_CHORUS_EFFECTS_SEND, 1000, 0),
 
-	/* 9. Chorus effects to send */
-	MODULATOR(0x00dd, 0x0, SS_GEN_CHORUS_EFFECTS_SEND, 200, 0),
+	/* ── SpessaSynth default modulators ── */
+	/* Envelope times (CC 73 attack, 75 decay, 72 release) via custom curves. */
+	ENV_MOD(SS_MIDCON_ATTACK_TIME, SS_GEN_ATTACK_VOL_ENV, &ATTACK_TIME_CURVE),
+	ENV_MOD(SS_MIDCON_DECAY_TIME, SS_GEN_DECAY_VOL_ENV, &DECAY_RELEASE_TIME_CURVE),
+	ENV_MOD(SS_MIDCON_RELEASE_TIME, SS_GEN_RELEASE_VOL_ENV, &DECAY_RELEASE_TIME_CURVE),
 
-	/* Now all the SpessaSynth default modulators! */
-	/* 1. Cc 73 (attack time) to volEnv attack */
+	/* CC 74 brightness -> filter cutoff */
 	MODULATOR(
-	MODSRC(
-	SS_MODCURVE_CONVEX,
-	true,
-	false,
-	true,
-	SS_MIDCON_ATTACK_TIME), /* Linear forward bipolar cc 72 */
-	0x0, /* No controller */
-	SS_GEN_ATTACK_VOL_ENV,
-	6000,
-	0),
+	MODSRC(SS_MODCURVE_LINEAR, true, false, true, SS_MIDCON_BRIGHTNESS),
+	0x0, SS_GEN_INITIAL_FILTER_FC, 4800, 0),
 
-	/* 2. Cc 72 (release time) to volEnv release */
-	MODULATOR(
-	MODSRC(
-	SS_MODCURVE_LINEAR,
-	true,
-	false,
-	true,
-	SS_MIDCON_RELEASE_TIME), /* Linear forward bipolar cc 72 */
-	0x0, /* No controller */
-	SS_GEN_RELEASE_VOL_ENV,
-	3600,
-	0),
+	/* CC 71 resonance -> filterQOffset (changes Q, not the level); only the
+	 * half past the center raises it (switch amount source). */
+	{ DEFAULT_RESONANT_MOD_SOURCE, DEFAULT_RESONANT_MOD_AMOUNT_SOURCE,
+	  SS_GEN_FILTER_Q_OFFSET, 250, 0, 0, false, false, false, NULL, NULL },
 
-	/* 3. Cc 75 (decay time) to vol env decay */
+	/* CC 67 soft pedal darkens the tone only. */
 	MODULATOR(
-	MODSRC(
-	SS_MODCURVE_LINEAR,
-	true,
-	false,
-	true,
-	SS_MIDCON_DECAY_TIME), /* Linear forward bipolar cc 75 */
-	0x0, /* No controller */
-	SS_GEN_DECAY_VOL_ENV,
-	3600,
-	0),
+	MODSRC(SS_MODCURVE_SWITCH, false, false, true, SS_MIDCON_SOFT_PEDAL),
+	0x0, SS_GEN_INITIAL_FILTER_FC, -1200, 0),
 
-	/* 4. Cc 74 (brightness) to filterFc */
-	MODULATOR(
-	MODSRC(
-	SS_MODCURVE_LINEAR,
-	true,
-	false,
-	true,
-	SS_MIDCON_BRIGHTNESS), /* Linear forwards bipolar cc 74 */
-	0x0, /* No controller */
-	SS_GEN_INITIAL_FILTER_FC,
-	9600,
-	0),
-
-	/* 5. Cc 71 (filter Q) to filter Q (default resonant modulator) */
-	MODULATOR(
-	DEFAULT_RESONANT_MOD_SOURCE,
-	0x0, /* No controller */
-	SS_GEN_INITIAL_FILTER_Q,
-	250,
-	0),
-
-	/* 6. Cc 67 (soft pedal) to filter fc
-	 *
-	 * Soft pedal darkens the tone and nothing else: upstream dropped the
-	 * companion soft-pedal-to-attenuation modulator and halved this amount
-	 * to -1200 in "More accurate default modulators".  The same commit
-	 * dropped a CC#8 balance-to-pan default, since neither SC-VA nor GS
-	 * supports CC#8. */
-	MODULATOR(
-	MODSRC(
-	SS_MODCURVE_SWITCH,
-	false,
-	false,
-	true,
-	SS_MIDCON_SOFT_PEDAL), /* Switch unipolar positive 67 */
-	0x0, /* No controller */
-	SS_GEN_INITIAL_FILTER_FC,
-	-1200,
-	0)
+	/* CC 94 variation depth -> variation (GS delay / XG variation) send. */
+	MODULATOR(0x00de, 0x0, SS_GEN_VARIATION_EFFECTS_SEND, 1000, 0)
 };
 
 const size_t SS_DEFAULT_MODULATOR_COUNT =
@@ -604,13 +577,82 @@ void ss_synthesis_data_free_array(SS_SynthesisData *data, size_t count) {
 	free(data);
 }
 
-/* Returns true if two modulators are identical (same sources, dest, transform type).
- * Does not compare transform_amount — used for SF2 spec §9.5 summing. */
+/* Two custom curves are identical only if their points match (upstream
+ * CustomCurve.isIdentical); NULL (built-in curve) matches only NULL. */
+static bool curves_identical(const SS_CustomCurve *a, const SS_CustomCurve *b) {
+	if(a == b) return true;
+	if(!a || !b) return false;
+	if(a->count != b->count) return false;
+	for(size_t i = 0; i < a->count; i++)
+		if(a->points[i].x != b->points[i].x || a->points[i].y != b->points[i].y)
+			return false;
+	return true;
+}
+
+/* Returns true if two modulators are identical (same sources, dest, transform
+ * type, and custom-curve points). Does not compare transform_amount — used for
+ * SF2 spec §9.5 summing. Upstream ModulatorSource.isIdentical compares the
+ * curve points, so modulators with different custom curves are not summed. */
 bool ss_modulator_is_identical(const SS_Modulator *a, const SS_Modulator *b) {
 	return a->source_enum == b->source_enum &&
 	       a->amount_source_enum == b->amount_source_enum &&
 	       a->dest_enum == b->dest_enum &&
-	       a->transform_type == b->transform_type;
+	       a->transform_type == b->transform_type &&
+	       curves_identical(a->primary_curve, b->primary_curve) &&
+	       curves_identical(a->amount_curve, b->amount_curve);
+}
+
+/* Generators that are only valid at the instrument level: SF2 2.04 §8.1.2
+ * says preset zones must ignore them, and upstream carries one
+ * INSTRUMENT_ONLY_GENERATORS set used both for preset-zone generators and
+ * for preset modulators targeting them (appliesToPreset). */
+static bool generator_is_instrument_only(uint16_t type) {
+	switch(type) {
+		case SS_GEN_START_ADDRS_OFFSET: case SS_GEN_END_ADDR_OFFSET:
+		case SS_GEN_STARTLOOP_ADDRS_OFFSET: case SS_GEN_ENDLOOP_ADDRS_OFFSET:
+		case SS_GEN_START_ADDRS_COARSE_OFFSET: case SS_GEN_END_ADDRS_COARSE_OFFSET:
+		case SS_GEN_STARTLOOP_ADDRS_COARSE_OFFSET: case SS_GEN_ENDLOOP_ADDRS_COARSE_OFFSET:
+		case SS_GEN_KEYNUM: case SS_GEN_VELOCITY: case SS_GEN_SAMPLE_MODES:
+		case SS_GEN_EXCLUSIVE_CLASS: case SS_GEN_OVERRIDING_ROOT_KEY:
+		case SS_GEN_FILTER_TYPE: case SS_GEN_MOD_LFO_WAVEFORM:
+		case SS_GEN_VIB_LFO_WAVEFORM: case SS_GEN_IGNORE_NOTE_OFF:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/* Preset modulators that target an instrument-only generator are ignored,
+ * so they supersede nothing (upstream appliesToPreset). */
+static bool modulator_applies_to_preset(uint16_t dest) {
+	return !generator_is_instrument_only(dest);
+}
+
+/* The generators whose values are a set of choices (upstream
+ * ENUMERATED_GENERATORS): a stored value outside the defined ones, from a
+ * later SFe version, counts as the default instead of the nearest one.
+ * sampleModes is not here: the voice maps any value outside 0 to 4 to 0. */
+static const SS_GeneratorType SS_ENUMERATED_GENERATORS[] = {
+	SS_GEN_FILTER_TYPE, SS_GEN_MOD_LFO_WAVEFORM,
+	SS_GEN_VIB_LFO_WAVEFORM, SS_GEN_IGNORE_NOTE_OFF
+};
+
+/* Of two identical modulators in a list the latter wins: drop every modulator
+ * that has an identical later one (upstream Modulator.getLatestOnly). The copy
+ * is shallow (curve pointers are shared), so compaction needs no freeing. */
+static void modulator_latest_only(SS_Modulator *list, size_t *count) {
+	size_t n = *count, out = 0;
+	for(size_t i = 0; i < n; i++) {
+		bool superseded = false;
+		for(size_t j = i + 1; j < n; j++) {
+			if(ss_modulator_is_identical(&list[i], &list[j])) {
+				superseded = true;
+				break;
+			}
+		}
+		if(!superseded) list[out++] = list[i];
+	}
+	*count = out;
 }
 
 /*
@@ -633,12 +675,24 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 	}
 	size_t count = 0;
 
-	/* Bank default modulators (preset's parent bank, or global defaults) */
+	/* Bank default modulators (preset's parent bank, or global defaults).
+	 * Of identical defaults only the last applies (upstream
+	 * effectiveDefaultModulators caches Modulator.getLatestOnly); the stored
+	 * list keeps its duplicates, so dedupe a shallow copy here. */
 	const SS_Modulator *def_mods = SS_DEFAULT_MODULATORS;
 	size_t def_mod_count = SS_DEFAULT_MODULATOR_COUNT;
 	if(preset->parent_bank && preset->parent_bank->custom_default_modulators) {
 		def_mods = preset->parent_bank->default_modulators;
 		def_mod_count = preset->parent_bank->default_mod_count;
+	}
+	SS_Modulator *def_dedup = NULL;
+	if(def_mod_count > 0) {
+		def_dedup = (SS_Modulator *)malloc((def_mod_count + 1) * sizeof(SS_Modulator));
+		if(def_dedup) {
+			for(size_t m = 0; m < def_mod_count; m++) def_dedup[m] = def_mods[m];
+			modulator_latest_only(def_dedup, &def_mod_count);
+			def_mods = def_dedup;
+		}
 	}
 
 	for(size_t pi = 0; pi < preset->zone_count; pi++) {
@@ -656,17 +710,19 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 		if(!inst) continue;
 
 		/* Preset generator offsets: zero-based, type-indexed.
-		 * Global zone sets first; local zone overrides (later write wins). */
+		 * Global zone sets first; local zone overrides (later write wins).
+		 * Instrument-only generators are ignored at the preset level
+		 * (upstream getVoiceParameters skips INSTRUMENT_ONLY_GENERATORS). */
 		int16_t preset_gens[SS_GEN_COUNT];
 		memset(preset_gens, 0, sizeof(preset_gens));
 		for(size_t g = 0; g < preset->global_zone.gen_count; g++) {
 			SS_GeneratorType t = preset->global_zone.generators[g].type;
-			if(t >= 0 && t < SS_GEN_COUNT)
+			if(t >= 0 && t < SS_GEN_COUNT && !generator_is_instrument_only(t))
 				preset_gens[t] = preset->global_zone.generators[g].value;
 		}
 		for(size_t g = 0; g < pz->base.gen_count; g++) {
 			SS_GeneratorType t = pz->base.generators[g].type;
-			if(t >= 0 && t < SS_GEN_COUNT)
+			if(t >= 0 && t < SS_GEN_COUNT && !generator_is_instrument_only(t))
 				preset_gens[t] = pz->base.generators[g].value;
 		}
 
@@ -676,19 +732,35 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 		(preset_mod_cap + 1) * sizeof(SS_Modulator));
 		size_t preset_mod_count = 0;
 		if(preset_mods) {
-			for(size_t m = 0; m < pz->base.mod_count; m++)
-				preset_mods[preset_mod_count++] = ss_modulator_copy(&pz->base.modulators[m]);
-			for(size_t m = 0; m < preset->global_zone.mod_count; m++) {
-				const SS_Modulator *gm = &preset->global_zone.modulators[m];
-				bool found = false;
-				for(size_t k = 0; k < preset_mod_count; k++) {
-					if(ss_modulator_is_identical(&preset_mods[k], gm)) {
-						found = true;
-						break;
-					}
+			for(size_t m = 0; m < pz->base.mod_count; m++) {
+				const SS_Modulator *pm = &pz->base.modulators[m];
+				if(modulator_applies_to_preset(pm->dest_enum))
+					preset_mods[preset_mod_count++] = ss_modulator_copy(pm);
+			}
+			modulator_latest_only(preset_mods, &preset_mod_count);
+			/* Preset global: filter + keep-last, then add the unique ones. */
+			SS_Modulator *gtmp = (SS_Modulator *)malloc(
+				(preset->global_zone.mod_count + 1) * sizeof(SS_Modulator));
+			if(gtmp) {
+				size_t gcount = 0;
+				for(size_t m = 0; m < preset->global_zone.mod_count; m++) {
+					const SS_Modulator *gm = &preset->global_zone.modulators[m];
+					if(modulator_applies_to_preset(gm->dest_enum))
+						gtmp[gcount++] = ss_modulator_copy(gm);
 				}
-				if(!found)
-					preset_mods[preset_mod_count++] = ss_modulator_copy(gm);
+				modulator_latest_only(gtmp, &gcount);
+				for(size_t m = 0; m < gcount; m++) {
+					bool found = false;
+					for(size_t k = 0; k < preset_mod_count; k++) {
+						if(ss_modulator_is_identical(&preset_mods[k], &gtmp[m])) {
+							found = true;
+							break;
+						}
+					}
+					if(!found)
+						preset_mods[preset_mod_count++] = gtmp[m];
+				}
+				free(gtmp);
 			}
 		}
 
@@ -711,6 +783,7 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 				result, capacity * sizeof(SS_SynthesisData));
 				if(!tmp) {
 					free(preset_mods);
+					free(def_dedup);
 					ss_synthesis_data_free_array(result, count);
 					*out_data = NULL;
 					return 0;
@@ -745,6 +818,15 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 				if(sum < -32768) sum = -32768;
 				sd->generators[g] = (int16_t)sum;
 			}
+			/* Enumerations out of their stored range fall back to the default,
+			 * before any saturation the modulator compute applies. */
+			for(size_t e = 0; e < sizeof(SS_ENUMERATED_GENERATORS) /
+			                           sizeof(SS_ENUMERATED_GENERATORS[0]); e++) {
+				SS_GeneratorType t = SS_ENUMERATED_GENERATORS[e];
+				const SS_GeneratorLimit *lim = &SS_GENERATOR_LIMITS[t];
+				if(sd->generators[t] < lim->min || sd->generators[t] > lim->max)
+					sd->generators[t] = lim->def;
+			}
 			/* EMU initial attenuation correction: multiply by 0.4. All EMU sound
 			 * cards have this quirk; all SF2 editors and players emulate it.
 			 *
@@ -754,9 +836,14 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 			 * centibel high: -46 gives -18 truncated where the floor is -19.
 			 * The multiply is left as * 0.4 rather than * 4 / 10 because 0.4
 			 * is not exact in binary, and the floor of a value that ought to
-			 * be a whole number lands either side depending on the sign. */
-			sd->generators[SS_GEN_INITIAL_ATTENUATION] =
-			(int16_t)floor((double)sd->generators[SS_GEN_INITIAL_ATTENUATION] * 0.4);
+			 * be a whole number lands either side depending on the sign.
+			 *
+			 * SFe 4.0 banks already store true centibels (upstream applies the
+			 * 0.4 factor in the SF2 reader, fromSF2Attenuation), so only SF2/SF3
+			 * files need the correction here. */
+			if(preset->parent_bank && preset->parent_bank->version.major < 4)
+				sd->generators[SS_GEN_INITIAL_ATTENUATION] =
+				(int16_t)lround((double)sd->generators[SS_GEN_INITIAL_ATTENUATION] * 0.4);
 
 			/* Modulator list (SF2 spec §9.5):
 			 *  1. Inst zone mods
@@ -769,21 +856,30 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 			sd->modulators = (SS_Modulator *)malloc((mod_cap + 1) * sizeof(SS_Modulator));
 			sd->mod_count = 0;
 			if(sd->modulators) {
-				/* 1. Inst zone mods */
+				/* 1. Inst zone mods (keep-last of identical) */
 				for(size_t m = 0; m < iz->base.mod_count; m++)
 					sd->modulators[sd->mod_count++] = ss_modulator_copy(&iz->base.modulators[m]);
-				/* 2. Unique from inst global zone */
-				for(size_t m = 0; m < inst->global_zone.mod_count; m++) {
-					const SS_Modulator *gm = &inst->global_zone.modulators[m];
-					bool found = false;
-					for(size_t k = 0; k < sd->mod_count; k++) {
-						if(ss_modulator_is_identical(&sd->modulators[k], gm)) {
-							found = true;
-							break;
+				modulator_latest_only(sd->modulators, &sd->mod_count);
+				/* 2. Unique from inst global zone (keep-last first) */
+				SS_Modulator *igtmp = (SS_Modulator *)malloc(
+					(inst->global_zone.mod_count + 1) * sizeof(SS_Modulator));
+				if(igtmp) {
+					size_t igcount = 0;
+					for(size_t m = 0; m < inst->global_zone.mod_count; m++)
+						igtmp[igcount++] = ss_modulator_copy(&inst->global_zone.modulators[m]);
+					modulator_latest_only(igtmp, &igcount);
+					for(size_t m = 0; m < igcount; m++) {
+						bool found = false;
+						for(size_t k = 0; k < sd->mod_count; k++) {
+							if(ss_modulator_is_identical(&sd->modulators[k], &igtmp[m])) {
+								found = true;
+								break;
+							}
 						}
+						if(!found)
+							sd->modulators[sd->mod_count++] = igtmp[m];
 					}
-					if(!found)
-						sd->modulators[sd->mod_count++] = ss_modulator_copy(gm);
+					free(igtmp);
 				}
 				/* 3. Unique bank defaults */
 				for(size_t m = 0; m < def_mod_count; m++) {
@@ -819,6 +915,8 @@ size_t ss_preset_get_synthesis_data(const SS_BasicPreset *preset,
 
 		free(preset_mods);
 	}
+	/* Array of struct copies only; curves are shared with the stored list. */
+	free(def_dedup);
 
 	*out_data = result;
 	return count;
@@ -845,6 +943,11 @@ void ss_soundbank_free(SS_SoundBank *bank) {
 	free(bank->samples);
 	if(bank->custom_default_modulators)
 		free(bank->default_modulators);
+	if(bank->custom_curves) {
+		for(size_t i = 0; i < bank->custom_curve_count; i++)
+			free((void *)bank->custom_curves[i].points);
+		free(bank->custom_curves);
+	}
 	free(bank);
 }
 
@@ -992,7 +1095,203 @@ typedef struct {
 	uint8_t bank_offset_lsb;
 } SS_SoundBankMatch;
 
-SS_BasicPreset *ss_soundbanks_find_preset(SS_SoundBank **banks,
+/* A selectable preset with its effective (offset-applied) bank, mirroring
+ * upstream SoundBankManagerPreset. */
+typedef struct {
+	SS_BasicPreset *p;
+	uint16_t msb;
+	uint16_t lsb;
+	uint32_t idx; /* insertion order, keeps the sort stable for dedup */
+} SelectablePreset;
+
+static bool selectable_is_drum(const SelectablePreset *e) {
+	return e->p->is_gm_gs_drum ||
+	       (e->p->parent_bank && e->p->parent_bank->is_xg_bank &&
+	        ss_bank_msb_is_xg_drum(e->msb));
+}
+static bool selectable_is_xg_drum(const SelectablePreset *e) {
+	return selectable_is_drum(e) && !e->p->is_gm_gs_drum;
+}
+
+/* Upstream MIDIPatchTools.compare: GM/GS drums last, then program, MSB, LSB. */
+static int compare_selectable(const void *a, const void *b) {
+	const SelectablePreset *aa = (const SelectablePreset *)a;
+	const SelectablePreset *bb = (const SelectablePreset *)b;
+	if(aa->p->is_gm_gs_drum && !bb->p->is_gm_gs_drum) return 1;
+	if(!aa->p->is_gm_gs_drum && bb->p->is_gm_gs_drum) return -1;
+	if(aa->p->program != bb->p->program) return (int)aa->p->program - (int)bb->p->program;
+	if(aa->msb != bb->msb) return (int)aa->msb - (int)bb->msb;
+	return (int)aa->lsb - (int)bb->lsb;
+}
+
+/* Deduplicate by patch identity (first bank wins), then sort by compare().
+ * Mirrors SoundBankManager.generatePresetList. Returns the new count.
+ *
+ * Sorting by (compare_selectable key, insertion index) makes the dedup an
+ * adjacency scan: within one identity run the smallest idx (the first bank)
+ * comes first, so keeping the first of each run is exactly the old O(n^2)
+ * first-wins behaviour. After dedup every identity key is unique, so
+ * compare_selectable is a total order and the resulting permutation is
+ * identical to dedup-then-qsort. */
+static int compare_dedup_sort(const void *a, const void *b) {
+	const SelectablePreset *aa = (const SelectablePreset *)a;
+	const SelectablePreset *bb = (const SelectablePreset *)b;
+	int c = compare_selectable(aa, bb);
+	if(c != 0) return c;
+	/* Equal compare_selectable key (which already implies equal
+	 * is_gm_gs_drum): keep insertion order so the first bank leads its
+	 * identity run. */
+	return (int)aa->idx - (int)bb->idx; /* idx fits in int32 (preset counts do) */
+}
+
+static size_t selectable_dedup_sort(SelectablePreset *list, size_t count) {
+	qsort(list, count, sizeof(*list), &compare_dedup_sort);
+	size_t out = 0;
+	for(size_t i = 0; i < count; i++) {
+		if(out > 0 && list[out - 1].p->program == list[i].p->program &&
+		   list[out - 1].msb == list[i].msb && list[out - 1].lsb == list[i].lsb &&
+		   list[out - 1].p->is_gm_gs_drum == list[i].p->is_gm_gs_drum) {
+			continue;
+		}
+		list[out++] = list[i];
+	}
+	return out;
+}
+
+/* Faithful port of upstream MIDIPatchTools.selectPatch over a sorted,
+ * deduplicated selectable list. */
+static SS_BasicPreset *select_patch_core(SelectablePreset *list, size_t count,
+                                         uint8_t program, uint16_t bank_msb,
+                                         uint16_t bank_lsb, int midi_system,
+                                         bool is_drum_channel, bool channel10) {
+	if(count == 0) return NULL;
+	/* Upstream's BankSelectHacks.isSystemXG: GM2 selects presets by bank
+	 * number exactly like XG does, only the drum/default banks differ. */
+	const bool isXG = midi_system == SS_SYSTEM_XG || midi_system == SS_SYSTEM_GM2;
+	const bool isGM2 = midi_system == SS_SYSTEM_GM2;
+	if(is_drum_channel && isXG) {
+		is_drum_channel = false;
+		bank_lsb = 0;
+		bank_msb = isGM2 ? 120 : 127;
+	}
+	const bool xgDrums = ss_bank_msb_is_xg_drum(bank_msb) && isXG;
+	/* The part-10 SFX-kit (MSB 126) drum fallback is XG-only: GM2 part 10
+	 * may turn melodic, so only the actual XG mode forces drums there. */
+	const bool xgDrumFallback = xgDrums ||
+	                            (channel10 && midi_system == SS_SYSTEM_XG &&
+	                             bank_msb == 126);
+
+	/* Exact match; melodic "MT" presets on bank 127 only count as XG drums
+	 * when the preset declares itself a drum. */
+	for(size_t i = 0; i < count; i++) {
+		SelectablePreset *e = &list[i];
+		if(e->p->program != program || e->msb != bank_msb || e->lsb != bank_lsb)
+			continue;
+		if(is_drum_channel || e->p->is_gm_gs_drum) {
+			if(e->p->is_gm_gs_drum != is_drum_channel) continue;
+		}
+		if(!xgDrums || selectable_is_xg_drum(e)) return e->p;
+		break;
+	}
+
+	if(is_drum_channel) {
+		for(size_t i = 0; i < count; i++)
+			if(list[i].p->is_gm_gs_drum && list[i].p->program == program &&
+			   list[i].lsb == bank_lsb) return list[i].p;
+		for(size_t i = 0; i < count; i++)
+			if(list[i].p->is_gm_gs_drum && list[i].p->program == program)
+				return list[i].p;
+		for(size_t i = 0; i < count; i++)
+			if(selectable_is_drum(&list[i]) && list[i].p->program == program &&
+			   (program < 49 || list[i].msb == 120)) return list[i].p;
+		for(size_t i = 0; i < count; i++)
+			if(list[i].p->is_gm_gs_drum) return list[i].p;
+		for(size_t i = 0; i < count; i++)
+			if(selectable_is_drum(&list[i])) return list[i].p;
+		return list[0].p;
+	}
+
+	if(xgDrumFallback) {
+		for(size_t i = 0; i < count; i++)
+			if(list[i].p->program == program && selectable_is_xg_drum(&list[i]))
+				return list[i].p;
+		for(size_t i = 0; i < count; i++) {
+			if(selectable_is_drum(&list[i]) && list[i].p->program == program) {
+				if(isGM2 || list[i].p->program < 49) return list[i].p;
+				break;
+			}
+		}
+		for(size_t i = 0; i < count; i++)
+			if(selectable_is_xg_drum(&list[i])) return list[i].p;
+		for(size_t i = 0; i < count; i++)
+			if(selectable_is_drum(&list[i])) return list[i].p;
+		return list[0].p;
+	}
+
+	/* Melodic preset: matching program, non-drum. */
+	size_t mel_count = 0;
+	for(size_t i = 0; i < count; i++)
+		if(list[i].p->program == program && !selectable_is_drum(&list[i]))
+			mel_count++;
+	if(mel_count == 0) return list[0].p;
+	SelectablePreset *mel = (SelectablePreset *)malloc(mel_count * sizeof(*mel));
+	if(!mel) return list[0].p;
+	size_t m = 0;
+	for(size_t i = 0; i < count; i++)
+		if(list[i].p->program == program && !selectable_is_drum(&list[i]))
+			mel[m++] = list[i];
+	SS_BasicPreset *result = NULL;
+	if(!isXG) {
+		for(size_t i = 0; i < mel_count && !result; i++)
+			if(mel[i].msb == 0 && mel[i].lsb == bank_lsb) result = mel[i].p;
+	}
+	if(isXG && !result) {
+		/* Upstream 5ed1a26: a missing XG variation falls back to the program's
+		 * base voice, not to an unrelated voice carrying the same LSB on another
+		 * bank.  Testcase: th06_08.mid (the Kr.Palto47 MU2000EX one). */
+		/* SF2 stores one bank number, read as the MSB, so an XG variation may
+		 * sit there.  A program with variations on MSB 0 stores them by the LSB,
+		 * so its other MSBs are real banks; MSB 48, 64 and 126 are voice banks of
+		 * their own (extra voices, SFX and SFX kits in MU2000EX). */
+		bool sf2_variation = bank_msb == 0 &&
+		                     bank_lsb != 48 && bank_lsb != 64 && bank_lsb != 126;
+		if(sf2_variation) {
+			for(size_t i = 0; i < mel_count; i++)
+				if(mel[i].msb == 0 && mel[i].lsb != 0) { sf2_variation = false; break; }
+		}
+		/* BankSelectHacks.getDefaultBank: GM2 keeps its base voices on 121. */
+		const uint16_t default_bank = isGM2 ? 121 : 0;
+		if(sf2_variation) {
+			for(size_t i = 0; i < mel_count && !result; i++)
+				if(mel[i].msb == bank_lsb && mel[i].lsb == 0) result = mel[i].p;
+		}
+		if(!result && (bank_msb == 64 || bank_msb == 126)) {
+			for(size_t i = 0; i < mel_count && !result; i++)
+				if(mel[i].msb == bank_msb && mel[i].lsb == 0) result = mel[i].p;
+		}
+		if(!result) {
+			for(size_t i = 0; i < mel_count && !result; i++)
+				if(mel[i].msb == default_bank && mel[i].lsb == 0) result = mel[i].p;
+		}
+		if(!result) {
+			for(size_t i = 0; i < mel_count && !result; i++)
+				if(mel[i].msb == 0 && mel[i].lsb == 0) result = mel[i].p;
+		}
+	}
+	if(!result) {
+		for(size_t i = 0; i < mel_count && !result; i++)
+			if(isXG ? mel[i].lsb == bank_lsb : mel[i].msb == bank_msb)
+				result = mel[i].p;
+	}
+	if(!result && (bank_lsb != 64 || !isXG)) {
+		const uint16_t bank = bank_msb > bank_lsb ? bank_msb : bank_lsb;
+		for(size_t i = 0; i < mel_count && !result; i++)
+			if(mel[i].lsb == bank || mel[i].msb == bank) result = mel[i].p;
+	}
+	if(!result) result = mel[0].p;
+	free(mel);
+	return result;
+}SS_BasicPreset *ss_soundbanks_find_preset(SS_SoundBank **banks,
                                           const uint16_t *bank_offsets,
                                           size_t bank_count,
                                           uint8_t program,
@@ -1000,228 +1299,31 @@ SS_BasicPreset *ss_soundbanks_find_preset(SS_SoundBank **banks,
                                           uint16_t bank_lsb,
                                           int midi_system,
                                           bool is_drum_channel) {
-	SS_BasicPreset *match = NULL;
-
-	const bool isXG = midi_system == SS_SYSTEM_XG;
-
-	if(is_drum_channel && isXG) {
-		/* This shouldn't happen */
-		is_drum_channel = false;
-		bank_lsb = 0;
-		bank_msb = midi_system == SS_SYSTEM_GM2 ? 120 : 127;
-	}
-
-	const bool xgDrums = ss_bank_msb_is_xg_drum(bank_msb) && isXG;
-
+	size_t cap = 0;
+	for(size_t b = 0; b < bank_count; b++) cap += banks[b]->preset_count;
+	if(cap == 0) return NULL;
+	SelectablePreset *list = (SelectablePreset *)malloc(cap * sizeof(*list));
+	if(!list) return NULL;
+	size_t count = 0;
 	for(size_t b = 0; b < bank_count; b++) {
 		SS_SoundBank *bank = banks[b];
-		const unsigned int bank_offset_lsb = bank_offsets[b] >> 8;
-		const unsigned int bank_offset_msb = bank_offsets[b] & 0xff;
+		const uint16_t off_msb = bank_offsets[b] & 0xff;
+		const uint16_t off_lsb = bank_offsets[b] >> 8;
 		for(size_t i = 0; i < bank->preset_count; i++) {
 			SS_BasicPreset *p = &bank->presets[i];
-			if(p->program != program) continue;
-			const bool is_drum_match = (is_drum_channel == p->is_gm_gs_drum);
-			if(!is_drum_match && !isXG) continue;
-			if((p->bank_lsb + bank_offset_lsb) != bank_lsb || (p->bank_msb + bank_offset_msb) != bank_msb) continue;
-			match = p;
-			break;
-		}
-		if(match) break;
-	}
-
-	if(match) {
-		/* Special case:
-		 * Non XG banks sometimes specify melodic "MT" presets at bank 127,
-		 * Which matches XG banks.
-		 * Testcase: 4gmgsmt-sf2_04-compat.sf2
-		 * Only match if the preset declares itself as drums
-		 */
-		if(!xgDrums || (xgDrums && ss_preset_is_xg_drum(match))) {
-			return match;
+			list[count].p = p;
+			list[count].msb = (uint16_t)(p->bank_msb + off_msb);
+			list[count].lsb = (uint16_t)(p->bank_lsb + off_lsb);
+			list[count].idx = (uint32_t)count;
+			count++;
 		}
 	}
-
-	/* No exact match... */
-	if(is_drum_channel) {
-		/* GM/GS drums: check for the exact program match */
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(p->program == program && p->is_gm_gs_drum) {
-					return p;
-				}
-			}
-		}
-
-		/* No match, pick any matching drum */
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(p->program == program && ss_preset_is_drum(p)) {
-					return p;
-				}
-			}
-		}
-
-		/* No match, pick the first drum preset, preferring GM/GS */
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(p->is_gm_gs_drum) {
-					return p;
-				}
-			}
-		}
-
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(ss_preset_is_drum(p)) {
-					return p;
-				}
-			}
-		}
-	}
-
-	if(xgDrums) {
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(p->program == program && ss_preset_is_xg_drum(p)) {
-					return p;
-				}
-			}
-		}
-
-		/* No match, pick any matching drum */
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(p->program == program && ss_preset_is_drum(p)) {
-					return p;
-				}
-			}
-		}
-
-		/* Pick any drums, preferring XG */
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(ss_preset_is_xg_drum(p)) {
-					return p;
-				}
-			}
-		}
-
-		for(size_t b = 0; b < bank_count; b++) {
-			SS_SoundBank *bank = banks[b];
-			for(size_t i = 0; i < bank->preset_count; i++) {
-				SS_BasicPreset *p = &bank->presets[i];
-				if(ss_preset_is_drum(p)) {
-					return p;
-				}
-			}
-		}
-	}
-
-	SS_SoundBankMatch *matches = NULL;
-	size_t match_count = 0;
-	size_t allocated_match_count = 0;
-
-	for(size_t b = 0; b < bank_count; b++) {
-		SS_SoundBank *bank = banks[b];
-		uint8_t bank_offset_msb = bank_offsets[b] >> 8;
-		uint8_t bank_offset_lsb = bank_offsets[b] & 0xff;
-		for(size_t i = 0; i < bank->preset_count; i++) {
-			SS_BasicPreset *p = &bank->presets[i];
-			if(p->program == program && !ss_preset_is_drum(p)) {
-				size_t new_match_count = match_count + 1;
-				if(new_match_count > allocated_match_count) {
-					allocated_match_count = allocated_match_count ? allocated_match_count * 2 : 16;
-					SS_SoundBankMatch *new_matches = (SS_SoundBankMatch *)realloc(matches, allocated_match_count * sizeof(SS_SoundBankMatch));
-					if(!new_matches) {
-						free(matches);
-						return NULL;
-					}
-					matches = new_matches;
-				}
-				if(new_match_count < allocated_match_count) {
-					size_t idx = match_count++;
-					matches[idx].preset = p;
-					matches[idx].bank_offset_msb = bank_offset_msb;
-					matches[idx].bank_offset_lsb = bank_offset_lsb;
-				}
-			}
-		}
-	}
-
-	/* No matches, return the first available preset */
-	if(match_count < 1) {
-		free(matches);
-		return bank_count ? &banks[0]->presets[0] : NULL;
-	}
-
-	match = NULL;
-	if(isXG) {
-		for(size_t i = 0; i < match_count; i++) {
-			SS_BasicPreset *p = matches[i].preset;
-			const unsigned int bank_offset_lsb = matches[i].bank_offset_lsb;
-			if((p->bank_lsb + bank_offset_lsb) == bank_lsb) {
-				match = p;
-				break;
-			}
-		}
-	} else {
-		for(size_t i = 0; i < match_count; i++) {
-			SS_BasicPreset *p = matches[i].preset;
-			const unsigned int bank_offset_msb = matches[i].bank_offset_msb;
-			if((p->bank_msb + bank_offset_msb) == bank_msb) {
-				match = p;
-				break;
-			}
-		}
-	}
-
-	if(match) {
-		free(matches);
-		return match;
-	}
-
-	/* Special XG case: 64 on LSB can't default to 64 MSB.
-	 * Testcase: Cybergate.mid
-	 * Selects 64 LSB on warm pad, on DLSbyXG.dls it gets replaced with Bird 2 SFX
-	 *
-	 * Extra case: Bank lsb 126 on Chrono_Trigger_-_To_Far_Away_Times.mid
-	 */
-	if((bank_lsb != 64 && bank_lsb != 126) || !isXG) {
-		const unsigned int bank = bank_msb > bank_lsb ? bank_msb : bank_lsb;
-		/* Any matching bank. */
-		for(size_t i = 0; i < match_count; i++) {
-			SS_BasicPreset *p = matches[i].preset;
-			const unsigned int bank_offset_msb = matches[i].bank_offset_msb;
-			const unsigned int bank_offset_lsb = matches[i].bank_offset_lsb;
-			if((p->bank_lsb + bank_offset_lsb) == bank || (p->bank_msb + bank_offset_msb) == bank) {
-				free(matches);
-				return p;
-			}
-		}
-	}
-
-	/* Return the first match */
-	match = matches[0].preset;
-	free(matches);
-
-	return match;
-}
-
-/**
+	count = selectable_dedup_sort(list, count);
+	SS_BasicPreset *r = select_patch_core(list, count, program, bank_msb, bank_lsb,
+	                                      midi_system, is_drum_channel, false);
+	free(list);
+	return r;
+}/**
  * Single bank helper for the above function.
  *
  * Capital tone fallback will fail seriously if using this to single
@@ -1256,181 +1358,33 @@ SS_BasicPreset *ss_filtered_banks_find_preset(SS_FilteredBank *const *fbanks,
                                               uint16_t bank_lsb,
                                               int midi_system,
                                               bool is_drum_channel) {
-	SS_BasicPreset *match = NULL;
-	const bool isXG = midi_system == SS_SYSTEM_XG;
-
-	if(is_drum_channel && isXG) {
-		is_drum_channel = false;
-		bank_lsb = 0;
-		bank_msb = midi_system == SS_SYSTEM_GM2 ? 120 : 127;
-	}
-
-	const bool xgDrums = ss_bank_msb_is_xg_drum(bank_msb) && isXG;
-
+	size_t cap = 0;
+	for(size_t b = 0; b < fbank_count; b++)
+		if(fbank_channel_match(fbanks[b], target_channel))
+			cap += fbanks[b]->preset_count;
+	if(cap == 0) return NULL;
+	SelectablePreset *list = (SelectablePreset *)malloc(cap * sizeof(*list));
+	if(!list) return NULL;
+	size_t count = 0;
 	for(size_t b = 0; b < fbank_count; b++) {
 		SS_FilteredBank *fb = fbanks[b];
 		if(!fbank_channel_match(fb, target_channel)) continue;
 		for(size_t i = 0; i < fb->preset_count; i++) {
 			SS_BasicPreset *p = &fb->presets[i];
-			if(p->program != program) continue;
-			const bool is_drum_match = (is_drum_channel == p->is_gm_gs_drum);
-			if(!is_drum_match && !isXG) continue;
-			if(p->bank_lsb != bank_lsb || p->bank_msb != bank_msb) continue;
-			match = p;
-			break;
-		}
-		if(match) break;
-	}
-
-	if(match) {
-		if(!xgDrums || (xgDrums && ss_preset_is_xg_drum(match))) {
-			return match;
+			list[count].p = p;
+			list[count].msb = p->bank_msb;
+			list[count].lsb = p->bank_lsb;
+			list[count].idx = (uint32_t)count;
+			count++;
 		}
 	}
-
-	if(is_drum_channel) {
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(p->program == program && p->is_gm_gs_drum) return p;
-			}
-		}
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(p->program == program && ss_preset_is_drum(p)) return p;
-			}
-		}
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(p->is_gm_gs_drum) return p;
-			}
-		}
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(ss_preset_is_drum(p)) return p;
-			}
-		}
-	}
-
-	if(xgDrums) {
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(p->program == program && ss_preset_is_xg_drum(p)) return p;
-			}
-		}
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(p->program == program && ss_preset_is_drum(p)) return p;
-			}
-		}
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(ss_preset_is_xg_drum(p)) return p;
-			}
-		}
-		for(size_t b = 0; b < fbank_count; b++) {
-			SS_FilteredBank *fb = fbanks[b];
-			if(!fbank_channel_match(fb, target_channel)) continue;
-			for(size_t i = 0; i < fb->preset_count; i++) {
-				SS_BasicPreset *p = &fb->presets[i];
-				if(ss_preset_is_drum(p)) return p;
-			}
-		}
-	}
-
-	/* Capital tone fallback: collect all non-drum presets matching program. */
-	SS_BasicPreset **matches = NULL;
-	size_t match_count = 0;
-	size_t allocated_match_count = 0;
-	SS_BasicPreset *first_preset = NULL;
-
-	for(size_t b = 0; b < fbank_count; b++) {
-		SS_FilteredBank *fb = fbanks[b];
-		if(!fbank_channel_match(fb, target_channel)) continue;
-		if(!first_preset && fb->preset_count > 0) first_preset = &fb->presets[0];
-		for(size_t i = 0; i < fb->preset_count; i++) {
-			SS_BasicPreset *p = &fb->presets[i];
-			if(p->program == program && !ss_preset_is_drum(p)) {
-				size_t new_match_count = match_count + 1;
-				if(new_match_count > allocated_match_count) {
-					allocated_match_count = allocated_match_count ? allocated_match_count * 2 : 16;
-					SS_BasicPreset **new_matches = (SS_BasicPreset **)realloc(
-					matches, allocated_match_count * sizeof(*new_matches));
-					if(!new_matches) {
-						free(matches);
-						return NULL;
-					}
-					matches = new_matches;
-				}
-				matches[match_count++] = p;
-			}
-		}
-	}
-
-	if(match_count < 1) {
-		free(matches);
-		return first_preset;
-	}
-
-	match = NULL;
-	if(isXG) {
-		for(size_t i = 0; i < match_count; i++) {
-			if(matches[i]->bank_lsb == bank_lsb) {
-				match = matches[i];
-				break;
-			}
-		}
-	} else {
-		for(size_t i = 0; i < match_count; i++) {
-			if(matches[i]->bank_msb == bank_msb) {
-				match = matches[i];
-				break;
-			}
-		}
-	}
-
-	if(match) {
-		free(matches);
-		return match;
-	}
-
-	if((bank_lsb != 64 && bank_lsb != 126) || !isXG) {
-		const unsigned int target = bank_msb > bank_lsb ? bank_msb : bank_lsb;
-		for(size_t i = 0; i < match_count; i++) {
-			SS_BasicPreset *p = matches[i];
-			if(p->bank_lsb == target || p->bank_msb == target) {
-				free(matches);
-				return p;
-			}
-		}
-	}
-
-	match = matches[0];
-	free(matches);
-	return match;
-}
-
-static int compare_presets(const void *a, const void *b) {
+	count = selectable_dedup_sort(list, count);
+	const bool channel10 = target_channel >= 0 && (target_channel % 16) == 9;
+	SS_BasicPreset *r = select_patch_core(list, count, program, bank_msb, bank_lsb,
+	                                      midi_system, is_drum_channel, channel10);
+	free(list);
+	return r;
+}static int compare_presets(const void *a, const void *b) {
 	SS_BasicPreset *aa = (SS_BasicPreset *)a;
 	SS_BasicPreset *bb = (SS_BasicPreset *)b;
 

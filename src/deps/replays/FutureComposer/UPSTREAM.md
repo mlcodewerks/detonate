@@ -1,11 +1,11 @@
 # FutureComposer / libtfmxaudiodecoder
 
 Vendored from arnaud-neny/rePlayer, revision
-`65271ed92403e750c733a5b7f02d02c52aecc43c`, directory
+`67be78cbe7fb50335de3c6a49516d323c55f6ed4`, directory
 `source/Replays/FutureComposer/libtfmxaudiodecoder`:
-https://github.com/arnaud-neny/rePlayer/tree/65271ed92403e750c733a5b7f02d02c52aecc43c/source/Replays/FutureComposer
+https://github.com/arnaud-neny/rePlayer/tree/67be78cbe7fb50335de3c6a49516d323c55f6ed4/source/Replays/FutureComposer
 
-Engine: Michael Schwendt's libtfmxaudiodecoder 1.0.14, including rePlayer's
+Engine from Michael Schwendt's libtfmxaudiodecoder 1.0.17, including rePlayer's
 companion-file callbacks, native tag scanning and precise mixer loop boundary
 changes. License: GPL-2.0-or-later; see `libtfmxaudiodecoder/COPYING` and the
 individual file notices.

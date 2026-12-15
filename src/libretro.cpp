@@ -56,8 +56,12 @@ static void context_reset()
         rglgen_resolve_symbols(hw.get_proc_address);
         if (detonate_gl11_resolve(hw.get_proc_address))
             gl_ready = ImGui_ImplOpenGL3_Init("#version 330 core");
-        if (gl_ready && !ImGui_ImplOpenGL3_CreateDeviceObjects())
-            context_destroy();
+        if (gl_ready)
+        {
+            ImGui_ImplOpenGL3_SetClipOrigin(0);
+            if (!ImGui_ImplOpenGL3_CreateDeviceObjects())
+                context_destroy();
+        }
     }
 #endif
     if (!gl_ready)

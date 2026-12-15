@@ -13,9 +13,14 @@ It allows you to:
 - Read DLS files to a SF2 compatible structure!
 - [and more!](#current-features)
 
-### Synced with upstream's 4.3.0 update
+### Synced with upstream's 4.4.14 release
 
-We've put through a huge corpus of tests to ensure feature parity with upstream, down to 99% of differences being float32 rounding errors. The C API has not changed significantly, you'll only need rebuilds.
+The v4.4.x line has landed: full Yamaha XG (SysEx and all, with the effects modeled on the Yamaha MU2000), the complete
+GS insertion effect set including the equalizer, SFe4/SF4 bank reading, and a faster engine. An SFe 4.0 conformance suite
+plus a huge MIDI/SoundFont corpus keeps feature parity verified, down to 99% of differences being float32 rounding errors.
+The C API has grown alongside upstream's (the shared library SONAME is now 12), so existing code just needs rebuilds.
+See [Known differences from upstream](#known-differences-from-upstream) for the handful of places the port diverges or is
+still playing catch-up.
 
 **[Project site (consider giving it a star!)](https://github.com/kode54/spessasynth_core_c)**
 
@@ -79,8 +84,10 @@ We've put through a huge corpus of tests to ensure feature parity with upstream,
     - **Reverb:** _Multiple characters including delay and panning delay!_
     - **Chorus:** _Modulated delay lines with multiple presets!_
     - **Delay:** _Three delay lines for all of your delay needs!_
-    - **Insertion Effects:** _The ultimate effects, they can give your sounds a completely different character! (limited support)_
-    - **GS Compatible:** _MIDI files can configure the effects accurately!_
+    - **Full Yamaha XG effects:** _Reverb, chorus, variation and insertion effects, modeled on the Yamaha MU2000!_
+    - **Insertion Effects:** _The ultimate effects, they can give your sounds a completely different character! (all 64
+      SC-88Pro EFX types)_
+    - **GS and XG Compatible:** _MIDI files can configure the effects accurately!_
     - **Replaceable:** _Effects not to your liking? You can replace them with your own!_
 - **Excellent MIDI Standards Support:**
     - **MIDI Controller Support:** Default supported
@@ -169,6 +176,16 @@ We've put through a huge corpus of tests to ensure feature parity with upstream,
 
 - Audio engine was originally written in pure TypeScript, but has been meticulously ported to C by the power of starting with vibes, working hard when that failed, and using a little vibe time for ages to find the dumbest of missing features compared to the original implementation.
 - [SF2 to DLS Conversion limits](https://spessasus.github.io/spessasynth_core/extra/dls-conversion-problem) _Coming soon!_
+
+### Known differences from upstream
+
+- **Sinc interpolator:** _The port keeps its own Tabula Sonora-derived sinc (half-kernel, double precision); upstream's newer `sinc.ts` is a different algorithm. Both default to hermite, so out-of-the-box behavior matches._
+- **Fixed channel table:** _Upstream grows its channel list on demand; the port allocates 16 × `SS_MIDI_PORT_COUNT` channels at compile time (64 by default), and SysEx port-select messages past the table target nothing._
+- **Writers still pending:** _Saving RMIDs, writing or converting SF2/SF3/DLS banks, and SF3 compression haven't been ported yet (plain MIDI saving works!)._
+- **Tracker modules:** _MOD/XM/S3M/IT playback hasn't been ported yet._
+- **MXMF:** _Plain and zlib-compressed XMF read fine; the zipped MXMF ringtone container doesn't._
+- **More permissive loading:** _The port opens the example HMI, XMI and MUS files that upstream 4.4.13 rejects._
+- **XG effects model the MU2000, not bit-exact:** _Like upstream, the XG DSP aims to sound like the hardware rather than match it sample for sample. The MU2000-only types (pitch change, exciter, compressor, lo-fi) fall back to the LSB-0 type or THRU/NO EFFECT; the ~185 ms silence after a type select is not reproduced (the new type starts at once); and the MU2000's fixed-point low-level quirks are not kept._
 
 #### TODO
 

@@ -49,6 +49,27 @@ size_t utf8_conv_utf32(uint32_t *out, size_t out_chars,
       const char *in, size_t in_size);
 
 /**
+ * utf8_conv_utf16:
+ * @out       : the UTF-16 units written
+ * @out_units : room at @out, in units
+ * @in        : UTF-8 text
+ * @in_size   : its size in bytes
+ *
+ * Converts @in to UTF-16, a character past U+FFFF as a surrogate pair.
+ * Stops at the end of @in, at a character that would not fit whole in
+ * what is left of @out, at a character cut off by the end of @in, and
+ * at what is not UTF-8 (a stray continuation byte, a lead byte of five
+ * or more, or a code point past U+10FFFF). A NUL is converted like any
+ * other character. Writes no terminator.
+ *
+ * Leaf function.
+ *
+ * @return the number of units written.
+ **/
+size_t utf8_conv_utf16(uint16_t *out, size_t out_units,
+      const char *in, size_t in_size);
+
+/**
  * utf16_conv_utf8:
  *
  * Leaf function.
@@ -99,6 +120,20 @@ const char *utf8skip(const char *str, size_t chars);
  * @return Returns garbage if it's not UTF-8.
  **/
 uint32_t utf8_walk(const char **string);
+
+/* utf8_walk with its ASCII case inline, for loops that walk text a
+ * codepoint at a time every frame: a call per character is most of
+ * what such a loop costs when the text is ASCII. */
+static INLINE uint32_t utf8_walk_inline(const char **string)
+{
+   const uint8_t *s = (const uint8_t*)*string;
+   if (*s < 0x80)
+   {
+      *string = (const char*)(s + 1);
+      return *s;
+   }
+   return utf8_walk(string);
+}
 
 /**
  * utf16_to_char_string:

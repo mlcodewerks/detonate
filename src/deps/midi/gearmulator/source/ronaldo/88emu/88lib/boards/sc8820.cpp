@@ -1,25 +1,18 @@
 #include "88lib/boards/sc8820.h"
 
-#include <algorithm>
-
 namespace emu88Lib
 {
 	Sc8820::Sc8820(const std::vector<uint8_t>& cpuRom, const std::vector<uint8_t>& programRom,
 		std::vector<uint8_t> wave0, std::vector<uint8_t> wave1)
 		: m_waves{std::move(wave0), std::move(wave1)}
 	{
-		if((cpuRom.size() != CpuRomSize && cpuRom.size() != ReconstructedCpuRomSize) ||
-			programRom.size() != ProgramRomSize ||
+		if(cpuRom.size() != CpuRomSize || programRom.size() != ProgramRomSize ||
 			m_waves[0].size() != 0x1000000 || m_waves[1].size() != 0x800000)
 			return;
 
 		using Bus = sh2::Bus;
 		auto& bus = m_machine.bus();
-		// The SH7017 maps 128 KiB of internal flash. Leave the unknown upper half
-		// erased when loading the reconstructed 64 KiB image.
-		std::vector<uint8_t> internal(CpuRomSize, 0xff);
-		std::copy(cpuRom.begin(), cpuRom.end(), internal.begin());
-		bus.load(0, internal.data(), internal.size());
+		bus.load(0, cpuRom.data(), cpuRom.size());
 		bus.map_rom(0x00d00000, ProgramRomSize, Bus::kClsCs3);
 		bus.load(0x00d00000, programRom.data(), programRom.size());
 		bus.map_ram(0x01000000, 0x80000, Bus::kClsDram);
@@ -140,7 +133,10 @@ namespace emu88Lib
 		m_xp.step();
 		const auto& send = dsp.serialOutput(xpLib::Dsp::SerialBus::b);
 		const auto sendCount = dsp.serialOutputCount(xpLib::Dsp::SerialBus::b);
-		const auto effect = m_lsp.process({sendCount > 0 ? send[0] : 0, sendCount > 1 ? send[1] : 0});
+		// The XP sends each word as its 18 high bits (0x3932 = 0x0010) and the
+		// LSP samples those 18.
+		constexpr int32_t sendBits = ~0x3f;
+		const auto effect = m_lsp.process({sendCount > 0 ? send[0] & sendBits : 0, sendCount > 1 ? send[1] & sendBits : 0});
 		// IC29 is non-inverting. Align the LSP result with the XP's 24-bit input.
 		m_lspReturn = {effect.first >> 8, effect.second >> 8};
 		const auto& output = dsp.serialOutput(xpLib::Dsp::SerialBus::d);

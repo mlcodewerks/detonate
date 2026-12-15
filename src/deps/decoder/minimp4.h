@@ -51,10 +51,14 @@ extern "C" {
 
 #define MP4D_AVC_SUPPORTED        1
 #define MP4D_HEVC_SUPPORTED       1
+#define MP4D_AV1_SUPPORTED        1
 #define MP4D_TIMESTAMPS_SUPPORTED 1
 
 // Enable TrackFragmentBaseMediaDecodeTimeBox support
+// Can be overridden at build time (-DMP4D_TFDT_SUPPORT=1).
+#ifndef MP4D_TFDT_SUPPORT
 #define MP4D_TFDT_SUPPORT         0
+#endif
 
 /************************************************************************/
 /*          Some values of MP4(E/D)_track_t->object_type_indication     */
@@ -129,7 +133,8 @@ typedef enum
 {
     e_audio,
     e_video,
-    e_private
+    e_private,
+    e_audio_pcm // raw/uncompressed PCM audio (QuickTime 'sowt' sample entry)
 } track_media_kind_t;
 
 typedef struct
@@ -153,6 +158,7 @@ typedef struct
         {
             // number of channels in the audio track.
             unsigned channelcount;
+            unsigned samplerate_hz;
         } a;
 
         struct
@@ -174,6 +180,12 @@ typedef struct
     // How many 'samples' in the track
     // The 'sample' is MP4 term, denoting audio or video frame
     unsigned sample_count;
+
+    // Elementary Stream Descriptor (ESDS) data offset
+    unsigned esds_offset;
+
+    // ESDS data size
+    unsigned esds_bytes;
 
     // Decoder-specific info (DSI) data
     unsigned char *dsi;
@@ -202,6 +214,10 @@ typedef struct
     // case 0x6C: return "Visual ISO/IEC 10918-1";
     unsigned object_type_indication;
 
+    // ISOBMFF sample entry type ('avc1', 'hvc1', 'av01', 'mp4a', 'mp4v',
+    // 'mp4s', ...) as a FOUR_CHAR_INT. 0 until a sample entry is parsed.
+    unsigned sample_entry;
+
 #if MP4D_INFO_SUPPORTED
     /************************************************************************/
     /*                 informational public data                            */
@@ -225,6 +241,11 @@ typedef struct
 
     // Track language: 3-char ISO 639-2T code: "und", "eng", "rus", "jpn" etc...
     unsigned char language[4];
+
+    // Transformation matrix and target width and height
+    float matrix[9];
+    float width;
+    float height;
 
     // MP4 stream type
     // case 0x00: return "Forbidden";
@@ -257,6 +278,56 @@ typedef struct
     } SampleDescription;
 #endif
 
+#if MP4D_AVC_SUPPORTED || MP4D_HEVC_SUPPORTED || MP4D_AV1_SUPPORTED
+    // Codec-specific configuration record data (avcC/hvcC/av1C).
+    union
+    {
+        struct {
+            unsigned char configurationVersion;
+            unsigned char AVCProfileIndication;
+            unsigned char profile_compatibility;
+            unsigned char AVCLevelIndication;
+            unsigned char lengthSizeMinusOne;
+        } avc1;
+
+        struct {
+            unsigned char configuration_version;
+            unsigned char general_profile_space;
+            unsigned char general_tier_flag;
+            unsigned char general_profile_idc;
+            unsigned int general_profile_compatibility_flags;
+            unsigned char general_constraint_indicator_flags[6];
+            unsigned char general_level_idc;
+            unsigned short min_spatial_segmentation_idc;
+            unsigned short parallelismType;
+            unsigned short chroma_format_idc;
+            unsigned short bit_depth_luma_minus8;
+            unsigned short bit_depth_chroma_minus8;
+            unsigned short avg_frame_rate;
+            unsigned short constant_frame_rate;
+            unsigned short num_temporal_layers;
+            unsigned short temporal_id_nested;
+            unsigned short length_size_minus1;
+        } hvc1;
+
+        struct {
+            unsigned char marker;
+            unsigned char version;
+            unsigned char seq_profile;
+            unsigned char seq_level_idx_0;
+            unsigned char seq_tier_0;
+            unsigned char high_bitdepth;
+            unsigned char twelve_bit;
+            unsigned char monochrome;
+            unsigned char chroma_subsampling_x;
+            unsigned char chroma_subsampling_y;
+            unsigned char chroma_sample_position;
+            unsigned char initial_presentation_delay_present;
+            unsigned char initial_presentation_delay_minus_one;
+        } av1;
+    } CodecDescription;
+#endif
+
     /************************************************************************/
     /*                 private data: MP4 indexes                            */
     /************************************************************************/
@@ -268,9 +339,40 @@ typedef struct
     unsigned chunk_count;
     MP4D_file_offset_t *chunk_offset;
 
+    // sample_to_chunk() resume point for the last query, valid whenever a
+    // caller queries nsample in non-decreasing order (the only pattern any
+    // caller in this codebase uses -- see sample_to_chunk()'s comment).
+    unsigned stc_cache_group;
+    unsigned stc_cache_nc;
+    unsigned stc_cache_sum;
+
+    // MP4D_frame_offset()'s in-chunk byte-offset resume point -- see that
+    // function's comment. Independent of stc_cache_* above: this caches
+    // the accumulated offset *within whatever chunk the previous query
+    // landed in*, which matters even when sample_to_chunk() never has to
+    // rescan (e.g. a single giant chunk holding every sample).
+    unsigned fo_cache_valid;
+    unsigned fo_cache_nsample;
+    MP4D_file_offset_t fo_cache_offset;
+
+    // Sync (random access) sample indices from the stss box.
+    unsigned *syncsamples;
+    unsigned syncsamples_count;
+
 #if MP4D_TIMESTAMPS_SUPPORTED
     unsigned *timestamp;
     unsigned *duration;
+    // Allocated length of timestamp/duration, tracked separately from any
+    // publicly exposed sample count: a malformed file's stsz sample_count
+    // can exceed the total sample count its own stts box declared, and
+    // MP4D_frame_offset() must bound-check against what was actually
+    // allocated, not what stsz merely claims.
+    unsigned timestamp_count;
+
+    // Composition timestamps (dts + ctts offset), plus their allocated
+    // length; NULL when the track has no ctts box.
+    unsigned *comp_timestamp;
+    unsigned comp_timestamp_count;
 #endif
 
 } MP4D_track_t;
@@ -364,12 +466,20 @@ int MP4D_open(MP4D_demux_t *mp4, int (*read_callback)(int64_t offset, void *buff
 *   MP4 term for 'frame'
 *
 *   frame_bytes [OUT]   - return coded frame size in bytes
-*   timestamp [OUT]     - return frame timestamp (in mp4->timescale units)
+*   dts [OUT]           - return frame decoding timestamp (in mp4->timescale units)
+*   pts [OUT]           - return frame presentation timestamp (in mp4->timescale units)
 *   duration [OUT]      - return frame duration (in mp4->timescale units)
+*   is_sync [OUT]       - return non-zero if the frame is a sync frame
 *
 *   function return offset for the frame
 */
-MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned int ntrack, unsigned int nsample, unsigned int *frame_bytes, unsigned *timestamp, unsigned *duration);
+MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned int ntrack, unsigned int nsample, unsigned int *frame_bytes, unsigned *dts, unsigned *pts, unsigned *duration, int *is_sync);
+
+/**
+*   Find the nearest sync frame at or before the given sample.
+*   Returns the sample index of the sync frame, or 0 when there is none.
+*/
+unsigned MP4D_nearest_sync_frame(const MP4D_demux_t *mp4, unsigned ntrack, unsigned nsample);
 
 /**
 *   De-allocated memory
@@ -532,6 +642,7 @@ enum
     BOX_vmhd    = FOUR_CHAR_INT( 'v', 'm', 'h', 'd' ),//VideoMediaHeaderAtomType
     BOX_url     = FOUR_CHAR_INT( 'u', 'r', 'l', ' ' ),
     BOX_urn     = FOUR_CHAR_INT( 'u', 'r', 'n', ' ' ),
+    BOX_colr    = FOUR_CHAR_INT( 'c', 'o', 'l', 'r' ),
 
     BOX_gnrv    = FOUR_CHAR_INT( 'g', 'n', 'r', 'v' ),//GenericVisualSampleEntryAtomType
     BOX_gnra    = FOUR_CHAR_INT( 'g', 'n', 'r', 'a' ),//GenericAudioSampleEntryAtomType
@@ -552,6 +663,8 @@ enum
     BOX_ipir    = FOUR_CHAR_INT( 'i', 'p', 'i', 'r' ),//IPIReferenceAtomType
     BOX_mp4s    = FOUR_CHAR_INT( 'm', 'p', '4', 's' ),//MPEGSampleEntryAtomType
     BOX_mp4a    = FOUR_CHAR_INT( 'm', 'p', '4', 'a' ),//MPEGAudioSampleEntryAtomType
+    BOX_sowt    = FOUR_CHAR_INT( 's', 'o', 'w', 't' ),//QuickTime uncompressed 16-bit little-endian PCM sample entry
+    BOX_chan    = FOUR_CHAR_INT( 'c', 'h', 'a', 'n' ),//QuickTime channel layout box (inside 'sowt')
     BOX_mp4v    = FOUR_CHAR_INT( 'm', 'p', '4', 'v' ),//MPEGVisualSampleEntryAtomType
 
     // http://www.itscj.ipsj.or.jp/sc29/open/29view/29n7644t.doc
@@ -568,6 +681,10 @@ enum
     BOX_hev1    = FOUR_CHAR_INT( 'h', 'e', 'v', '1' ),
     BOX_hvc1    = FOUR_CHAR_INT( 'h', 'v', 'c', '1' ),
     BOX_hvcC    = FOUR_CHAR_INT( 'h', 'v', 'c', 'C' ),
+
+    // AV1
+    BOX_av01    = FOUR_CHAR_INT( 'a', 'v', '0', '1' ),
+    BOX_av1C    = FOUR_CHAR_INT( 'a', 'v', '1', 'C' ),
 
     //3GPP atoms
     BOX_samr    = FOUR_CHAR_INT( 's', 'a', 'm', 'r' ),//AMRSampleEntryAtomType
@@ -666,10 +783,11 @@ typedef struct
     unsigned flag_random_access;
 } sample_t;
 
-typedef struct {
+typedef struct
+{
     unsigned char *data;
-    int bytes;
-    int capacity;
+    size_t bytes;
+    size_t capacity;
 } minimp4_vector_t;
 
 typedef struct
@@ -681,6 +799,10 @@ typedef struct
     minimp4_vector_t vsps;  // or dsi for audio
     minimp4_vector_t vpps;  // not used for audio
     minimp4_vector_t vvps;  // used for HEVC
+
+    // Accumulated duration of samples written in fragmentation mode;
+    // used as the tfdt base media decode time.
+    uint64_t fragment_duration_sum;
 
 } track_t;
 
@@ -737,7 +859,7 @@ static const unsigned char box_ftyp[] = {
 /**
     Allocate vector with given size, return 1 on success, 0 on fail
 */
-static int minimp4_vector_init(minimp4_vector_t *h, int capacity)
+static int minimp4_vector_init(minimp4_vector_t *h, size_t capacity)
 {
     h->bytes = 0;
     h->capacity = capacity;
@@ -761,9 +883,9 @@ static void minimp4_vector_reset(minimp4_vector_t *h)
 static int minimp4_vector_grow(minimp4_vector_t *h, int bytes)
 {
     void *p;
-    int new_size = h->capacity*2 + 1024;
-    if (new_size < h->capacity + bytes)
-        new_size = h->capacity + bytes + 1024;
+    size_t new_size = h->capacity*2 + 1024;
+    if (new_size < h->capacity + (size_t)bytes)
+        new_size = h->capacity + (size_t)bytes + 1024;
     p = realloc(h->data, new_size);
     if (!p)
         return 0;
@@ -780,14 +902,14 @@ static int minimp4_vector_grow(minimp4_vector_t *h, int bytes)
 static unsigned char *minimp4_vector_alloc_tail(minimp4_vector_t *h, int bytes)
 {
     unsigned char *p;
-    if (!h->data && !minimp4_vector_init(h, 2*bytes + 1024))
+    if (!h->data && !minimp4_vector_init(h, (size_t)2*bytes + 1024))
         return NULL;
-    if ((h->capacity - h->bytes) < bytes && !minimp4_vector_grow(h, bytes))
+    if ((h->capacity - h->bytes) < (size_t)bytes && !minimp4_vector_grow(h, bytes))
         return NULL;
     assert(h->data);
-    assert((h->capacity - h->bytes) >= bytes);
+    assert((h->capacity - h->bytes) >= (size_t)bytes);
     p = h->data + h->bytes;
-    h->bytes += bytes;
+    h->bytes += (size_t)bytes;
     return p;
 }
 
@@ -841,7 +963,7 @@ MP4E_mux_t *MP4E_open(int sequential_mode_flag, int enable_fragmentation, void *
 int MP4E_add_track(MP4E_mux_t *mux, const MP4E_track_t *track_data)
 {
     track_t *tr;
-    int ntr = mux->tracks.bytes / sizeof(track_t);
+    int ntr = (int)(mux->tracks.bytes / sizeof(track_t));
 
     if (!mux || !track_data)
         return MP4E_STATUS_BAD_ARGUMENTS;
@@ -857,16 +979,6 @@ int MP4E_add_track(MP4E_mux_t *mux, const MP4E_track_t *track_data)
     minimp4_vector_init(&tr->vpps, 0);
     minimp4_vector_init(&tr->pending_sample, 0);
     return ntr;
-}
-
-static const unsigned char *next_dsi(const unsigned char *p, const unsigned char *end, int *bytes)
-{
-    if (p < end + 2)
-    {
-        *bytes = p[0]*256 + p[1];
-        return p + 2;
-    } else
-        return NULL;
 }
 
 static int append_mem(minimp4_vector_t *v, const void *mem, int bytes)
@@ -1105,9 +1217,10 @@ int MP4E_put_sample(MP4E_mux_t *mux, int track_num, const void *data, int data_b
     if (mux->enable_fragmentation)
     {
         #if MP4D_TFDT_SUPPORT
-        // NOTE: assume a constant `duration` to calculate current timestamp
-        uint64_t timestamp = (uint64_t)mux->fragments_count * duration;
+        // Correct for variable sample durations, unlike fragments_count * duration.
+        uint64_t timestamp = tr->fragment_duration_sum;
         #endif
+        tr->fragment_duration_sum += (uint64_t)duration;
         if (!mux->fragments_count++)
             ERR(mp4e_flush_index(mux)); // write file headers before 1st sample
         // write MOOF + MDAT + sample data
@@ -1166,6 +1279,24 @@ static int od_size_of_size(int size)
 }
 
 /**
+*   Write a big-endian 7-bit variable-length OD length field: each byte
+*   carries 7 bits of the value, and the high bit (0x80) marks that
+*   another byte follows.
+*/
+static void write_od_len(unsigned char **p, unsigned size)
+{
+    unsigned char buf[5];
+    int n = 0, i;
+    do {
+        buf[n++] = (unsigned char)(size & 0x7F);
+        size >>= 7;
+    } while (size);
+    for (i = n - 1; i > 0; i--)
+        *(*p)++ = (unsigned char)(buf[i] | 0x80);
+    *(*p)++ = buf[0];
+}
+
+/**
 *   Add or remove MP4 file text comment according to Apple specs:
 *   https://developer.apple.com/library/mac/documentation/QuickTime/QTFF/Metadata/Metadata.html#//apple_ref/doc/uid/TP40000939-CH1-SW1
 *   http://atomicparsley.sourceforge.net/mpeg-4files.html
@@ -1191,7 +1322,8 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
     unsigned char *stack_base[20]; // atoms nesting stack
     unsigned char **stack = stack_base;
     unsigned char *base, *p;
-    unsigned int ntr, index_bytes, ntracks = mux->tracks.bytes / sizeof(track_t);
+    unsigned int ntr, ntracks = (unsigned)(mux->tracks.bytes / sizeof(track_t));
+    size_t index_bytes;
     int i, err;
 
     // How much memory needed for indexes
@@ -1213,6 +1345,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
         index_bytes += tr->smpl.bytes * (sizeof(sample_t) + 4 + 4) / sizeof(sample_t);
         index_bytes += tr->vsps.bytes;
         index_bytes += tr->vpps.bytes;
+        index_bytes += tr->vvps.bytes;
 
         ERR(write_pending_data(mux, tr));
     }
@@ -1259,7 +1392,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
         {
             track_t *tr = ((track_t*)mux->tracks.data) + 0;    // take 1st track
             unsigned duration = get_duration(tr);
-            duration = (unsigned)(duration * 1LL * MOOV_TIMESCALE / tr->info.time_scale);
+            duration = tr->info.time_scale ? (unsigned)(duration * 1LL * MOOV_TIMESCALE / tr->info.time_scale) : 0;
             WRITE_4(MOOV_TIMESCALE); // duration
             WRITE_4(duration); // duration
         }
@@ -1289,7 +1422,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
     {
         track_t *tr = ((track_t*)mux->tracks.data) + ntr;
         unsigned duration = get_duration(tr);
-        int samples_count = tr->smpl.bytes / sizeof(sample_t);
+        int samples_count = (int)(tr->smpl.bytes / sizeof(sample_t));
         const sample_t *sample = (const sample_t *)tr->smpl.data;
         unsigned handler_type;
         const char *handler_ascii = NULL;
@@ -1302,6 +1435,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
         switch (tr->info.track_media_kind)
         {
             case e_audio:
+            case e_audio_pcm:
                 handler_type = MP4E_HANDLER_TYPE_SOUN;
                 handler_ascii = "SoundHandler";
                 break;
@@ -1322,7 +1456,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
             WRITE_4(0);             // modification_time
             WRITE_4(ntr + 1);       // track_ID
             WRITE_4(0);             // reserved
-            WRITE_4((unsigned)(duration * 1LL * MOOV_TIMESCALE / tr->info.time_scale));
+            WRITE_4(tr->info.time_scale ? (unsigned)(duration * 1LL * MOOV_TIMESCALE / tr->info.time_scale) : 0);
             WRITE_4(0); WRITE_4(0); // reserved[2]
             WRITE_2(0);             // layer
             WRITE_2(0);             // alternate_group
@@ -1340,8 +1474,8 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
                 WRITE_4(0); // height
             } else
             {
-                WRITE_4(tr->info.u.v.width*0x10000);  // width
-                WRITE_4(tr->info.u.v.height*0x10000); // height
+                WRITE_4((unsigned)tr->info.u.v.width*0x10000);  // width
+                WRITE_4((unsigned)tr->info.u.v.height*0x10000); // height
             }
             END_ATOM;
 
@@ -1379,7 +1513,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
 
                 ATOM(BOX_minf);
 
-                    if (tr->info.track_media_kind == e_audio)
+                    if (tr->info.track_media_kind == e_audio || tr->info.track_media_kind == e_audio_pcm)
                     {
                         // Sound Media Header Box
                         ATOM_FULL(BOX_smhd, 0);
@@ -1435,26 +1569,25 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
                                 WRITE_2(tr->info.u.a.channelcount); // channelcount
                                 WRITE_2(16); // samplesize
                                 WRITE_4(0);  // pre_defined+reserved
-                                WRITE_4((tr->info.time_scale << 16));  // samplerate == = {timescale of media}<<16;
+                                WRITE_4((tr->info.u.a.samplerate_hz << 16));  // samplerate
                             }
 
                                 ATOM_FULL(BOX_esds, 0);
                                 if (tr->vsps.bytes > 0)
                                 {
-                                    int dsi_bytes = tr->vsps.bytes - 2; //  - two bytes size field
+                                    int dsi_bytes = (int)(tr->vsps.bytes - 2); //  - two bytes size field
                                     int dsi_size_size = od_size_of_size(dsi_bytes);
                                     int dcd_bytes = dsi_bytes + dsi_size_size + 1 + (1 + 1 + 3 + 4 + 4);
                                     int dcd_size_size = od_size_of_size(dcd_bytes);
                                     int esd_bytes = dcd_bytes + dcd_size_size + 1 + 3;
 
-#define WRITE_OD_LEN(size) if (size > 0x7F) do { size -= 0x7F; WRITE_1(0x00ff); } while (size > 0x7F); WRITE_1(size)
                                     WRITE_1(3); // OD_ESD
-                                    WRITE_OD_LEN(esd_bytes);
+                                    write_od_len(&p, (unsigned)esd_bytes);
                                     WRITE_2(0); // ES_ID(2) // TODO - what is this?
                                     WRITE_1(0); // flags(1)
 
                                     WRITE_1(4); // OD_DCD
-                                    WRITE_OD_LEN(dcd_bytes);
+                                    write_od_len(&p, (unsigned)dcd_bytes);
                                     if (tr->info.track_media_kind == e_audio)
                                     {
                                         WRITE_1(MP4_OBJECT_TYPE_AUDIO_ISO_IEC_14496_3); // OD_DCD
@@ -1470,12 +1603,43 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
                                     WRITE_4(0); // avg_bitrate_bps TODO
 
                                     WRITE_1(5); // OD_DSI
-                                    WRITE_OD_LEN(dsi_bytes);
+                                    write_od_len(&p, (unsigned)dsi_bytes);
                                     for (i = 0; i < dsi_bytes; i++)
                                     {
                                         WRITE_1(tr->vsps.data[2 + i]);
                                     }
                                 }
+                                END_ATOM;
+                            END_ATOM;
+                        }
+                        else if (tr->info.track_media_kind == e_audio_pcm)
+                        {
+                            // QuickTime uncompressed PCM sample entry
+                            // (SoundSampleDescription v0 + 'chan' box, matching
+                            // FFmpeg's mov muxer layout; 'sowt' == 16-bit little-endian).
+                            unsigned layout_tag = 0;
+                            if (tr->info.u.a.channelcount == 1)
+                                layout_tag = 0x00640001; // Mono
+                            else if (tr->info.u.a.channelcount == 2)
+                                layout_tag = 0x00650002; // Stereo
+
+                            ATOM(BOX_sowt);
+                                WRITE_4(0); WRITE_2(0); // reserved[6]
+                                WRITE_2(1); // data_reference_index
+                                WRITE_2(0); // version = 0
+                                WRITE_2(0); // revision
+                                WRITE_4(0); // vendor
+                                WRITE_2(tr->info.u.a.channelcount); // channel count
+                                WRITE_2(16); // sample size (bits)
+                                WRITE_2(-2); // compression id (-2 == 'sowt', little-endian 16-bit)
+                                WRITE_2(0); // packet size
+                                WRITE_4(tr->info.time_scale << 16); // sample rate (16.16 fixed point)
+
+                                ATOM(BOX_chan);
+                                    WRITE_4(0);          // version + flags
+                                    WRITE_4(layout_tag); // channel layout tag
+                                    WRITE_4(0);          // channel bitmap
+                                    WRITE_4(0);          // number of channel descriptions
                                 END_ATOM;
                             END_ATOM;
                         }
@@ -1521,9 +1685,11 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
                                 ATOM(BOX_avcC);
                                 // AVCDecoderConfigurationRecord 5.2.4.1.1
                                 WRITE_1(1); // configurationVersion
-                                WRITE_1(tr->vsps.data[2 + 1]);
-                                WRITE_1(tr->vsps.data[2 + 2]);
-                                WRITE_1(tr->vsps.data[2 + 3]);
+                                // AVCProfileIndication / profile_compatibility / AVCLevelIndication:
+                                // don't read uninitialized vector bytes when the SPS is truncated.
+                                WRITE_1(tr->vsps.bytes >= 6 ? tr->vsps.data[3] : 0);
+                                WRITE_1(tr->vsps.bytes >= 6 ? tr->vsps.data[4] : 0);
+                                WRITE_1(tr->vsps.bytes >= 6 ? tr->vsps.data[5] : 0);
                                 WRITE_1(255); // 0xfc + NALU_len - 1
                                 WRITE_1(0xe0 | numOfSequenceParameterSets);
                                 for (i = 0; i < tr->vsps.bytes; i++)
@@ -1537,7 +1703,7 @@ static int mp4e_flush_index(MP4E_mux_t *mux)
                                 }
                             } else
                             {
-                                int numOfVPS  = items_count(&tr->vpps);
+                                int numOfVPS  = items_count(&tr->vvps);
                                 ATOM(BOX_hvcC);
                                 // TODO: read actual params from stream
                                 WRITE_1(1);    // configurationVersion
@@ -1749,12 +1915,13 @@ int MP4E_close(MP4E_mux_t *mux)
         err = mp4e_flush_index(mux);
     if (mux->text_comment)
         free(mux->text_comment);
-    ntracks = mux->tracks.bytes / sizeof(track_t);
+    ntracks = (unsigned)(mux->tracks.bytes / sizeof(track_t));
     for (ntr = 0; ntr < ntracks; ntr++)
     {
         track_t *tr = ((track_t*)mux->tracks.data) + ntr;
         minimp4_vector_reset(&tr->vsps);
         minimp4_vector_reset(&tr->vpps);
+        minimp4_vector_reset(&tr->vvps);
         minimp4_vector_reset(&tr->smpl);
         minimp4_vector_reset(&tr->pending_sample);
     }
@@ -1803,7 +1970,15 @@ static void flush_bits(bit_reader_t *bs, int n)
     bs->cache_free_bits += n;
     if (bs->cache_free_bits >= 0)
     {
-        bs->cache |= ((uint32_t)LOAD_SHORT(*bs->buf)) << bs->cache_free_bits;
+        // Read two bytes (or one, near the end) with byte-aligned loads and zero-stuff past the end of the buffer.
+        unsigned int word = 0;
+        const unsigned char *b = (const unsigned char *)bs->buf;
+        const unsigned char *end = (const unsigned char *)bs->origin + bs->origin_bytes;
+        if (b + 1 < end)
+            word = ((unsigned)b[0] << 8) | b[1];
+        else if (b < end)
+            word = (unsigned)b[0] << 8;
+        bs->cache |= word << bs->cache_free_bits;
         bs->buf++;
         bs->cache_free_bits -= 16;
     }
@@ -1859,8 +2034,9 @@ static int ue_bits(bit_reader_t *bs)
 {
     int clz;
     int val;
-    for (clz = 0; !get_bits(bs, 1); clz++) {}
-    //get_bits(bs, clz + 1);
+    for (clz = 0; clz <= 16 && !get_bits(bs, 1); clz++) {}
+    if (clz > 16)
+        return 0;   // truncated/malformed code: too many leading zeros
     val = (1 << clz) - 1 + (clz ? get_bits(bs, clz) : 0);
     return val;
 }
@@ -1878,9 +2054,7 @@ typedef struct
     bs_item_t  *origin;  // initial position
 } bs_t;
 
-#define SWAP32(x) (uint32_t)((((x) >> 24) & 0xFF) | (((x) >> 8) & 0xFF00) | (((x) << 8) & 0xFF0000) | ((x & 0xFF) << 24))
-
-static void h264e_bs_put_bits(bs_t *bs, unsigned n, unsigned val)
+static void minimp4_bs_put_bits(bs_t *bs, unsigned n, unsigned val)
 {
     assert(!(val >> n));
     bs->shift -= n;
@@ -1889,19 +2063,20 @@ static void h264e_bs_put_bits(bs_t *bs, unsigned n, unsigned val)
     {
         assert(-bs->shift < 32);
         bs->cache |= val >> -bs->shift;
-        *bs->buf++ = SWAP32(bs->cache);
+        WR4((unsigned char *)bs->buf, bs->cache);
+        bs->buf++;
         bs->shift = 32 + bs->shift;
         bs->cache = 0;
     }
     bs->cache |= val << bs->shift;
 }
 
-static void h264e_bs_flush(bs_t *bs)
+static void minimp4_bs_flush(bs_t *bs)
 {
-    *bs->buf = SWAP32(bs->cache);
+    WR4((unsigned char *)bs->buf, bs->cache);
 }
 
-static unsigned h264e_bs_get_pos_bits(const bs_t *bs)
+static unsigned minimp4_bs_get_pos_bits(const bs_t *bs)
 {
     unsigned pos_bits = (unsigned)((bs->buf - bs->origin)*BS_BITS);
     pos_bits += BS_BITS - bs->shift;
@@ -1909,10 +2084,10 @@ static unsigned h264e_bs_get_pos_bits(const bs_t *bs)
     return pos_bits;
 }
 
-static unsigned h264e_bs_byte_align(bs_t *bs)
+static unsigned minimp4_bs_byte_align(bs_t *bs)
 {
-    int pos = h264e_bs_get_pos_bits(bs);
-    h264e_bs_put_bits(bs, -pos & 7, 0);
+    int pos = minimp4_bs_get_pos_bits(bs);
+    minimp4_bs_put_bits(bs, -pos & 7, 0);
     return pos + (-pos & 7);
 }
 
@@ -1930,7 +2105,7 @@ static unsigned h264e_bs_byte_align(bs_t *bs)
 *   [7..14] => 0001xxx
 *
 */
-static void h264e_bs_put_golomb(bs_t *bs, unsigned val)
+static void minimp4_bs_put_golomb(bs_t *bs, unsigned val)
 {
     int size = 0;
     unsigned t = val + 1;
@@ -1939,10 +2114,10 @@ static void h264e_bs_put_golomb(bs_t *bs, unsigned val)
         size++;
     } while (t >>= 1);
 
-    h264e_bs_put_bits(bs, 2*size - 1, val + 1);
+    minimp4_bs_put_bits(bs, 2*size - 1, val + 1);
 }
 
-static void h264e_bs_init_bits(bs_t *bs, void *data)
+static void minimp4_bs_init_bits(bs_t *bs, void *data)
 {
     bs->origin = (bs_item_t*)data;
     bs->buf = bs->origin;
@@ -2041,11 +2216,13 @@ static void copy_bits(bit_reader_t *bs, bs_t *bd)
 {
     unsigned cb, bits;
     int bit_count = remaining_bits(bs);
+    if (bit_count <= 0)
+        return;   // nothing left to copy (truncated NAL)
     while (bit_count > 7)
     {
         cb = MINIMP4_MIN(bit_count - 7, 8);
         bits = GetBits(cb);
-        h264e_bs_put_bits(bd, cb, bits);
+        minimp4_bs_put_bits(bd, cb, bits);
         bit_count -= cb;
     }
 
@@ -2057,7 +2234,7 @@ static void copy_bits(bit_reader_t *bs, bs_t *bd)
     }
     if (bit_count)
     {
-        h264e_bs_put_bits(bd, bit_count, bits);
+        minimp4_bs_put_bits(bd, bit_count, bits);
     }
 }
 
@@ -2067,19 +2244,22 @@ static int change_sps_id(bit_reader_t *bs, bs_t *bd, int new_id, int *old_id)
     for (i = 0; i < 3; i++)
     {
         bits = GetBits(8);
-        h264e_bs_put_bits(bd, 8, bits);
+        minimp4_bs_put_bits(bd, 8, bits);
     }
     sps_id = ue_bits(bs);               // max = 31
+
+    if (sps_id >= MINIMP4_MAX_SPS)
+        return 0;   // malformed SPS id, reject (CWE-125/787)
 
     *old_id = sps_id;
     sps_id = new_id;
     assert(sps_id <= 31);
 
-    h264e_bs_put_golomb(bd, sps_id);
+    minimp4_bs_put_golomb(bd, sps_id);
     copy_bits(bs, bd);
 
-    bytes = h264e_bs_byte_align(bd) / 8;
-    h264e_bs_flush(bd);
+    bytes = minimp4_bs_byte_align(bd) / 8;
+    minimp4_bs_flush(bd);
     return bytes;
 }
 
@@ -2089,6 +2269,9 @@ static int patch_pps(h264_sps_id_patcher_t *h, bit_reader_t *bs, bs_t *bd, int n
     unsigned pps_id = ue_bits(bs);  // max = 255
     unsigned sps_id = ue_bits(bs);  // max = 31
 
+    if (pps_id >= MINIMP4_MAX_PPS || sps_id >= MINIMP4_MAX_SPS)
+        return 0;   // malformed id, reject (CWE-125/787)
+
     *old_id = pps_id;
     sps_id = h->map_sps[sps_id];
     pps_id = new_pps_id;
@@ -2096,29 +2279,33 @@ static int patch_pps(h264_sps_id_patcher_t *h, bit_reader_t *bs, bs_t *bd, int n
     assert(sps_id <= 31);
     assert(pps_id <= 255);
 
-    h264e_bs_put_golomb(bd, pps_id);
-    h264e_bs_put_golomb(bd, sps_id);
+    minimp4_bs_put_golomb(bd, pps_id);
+    minimp4_bs_put_golomb(bd, sps_id);
     copy_bits(bs, bd);
 
-    bytes = h264e_bs_byte_align(bd) / 8;
-    h264e_bs_flush(bd);
+    bytes = minimp4_bs_byte_align(bd) / 8;
+    minimp4_bs_flush(bd);
     return bytes;
 }
 
-static void patch_slice_header(h264_sps_id_patcher_t *h, bit_reader_t *bs, bs_t *bd)
+static int patch_slice_header(h264_sps_id_patcher_t *h, bit_reader_t *bs, bs_t *bd)
 {
     unsigned first_mb_in_slice = ue_bits(bs);
     unsigned slice_type = ue_bits(bs);
     unsigned pps_id = ue_bits(bs);
 
+    if (pps_id >= MINIMP4_MAX_PPS)
+        return 0;   // malformed PPS id, reject (CWE-125)
+
     pps_id = h->map_pps[pps_id];
 
     assert(pps_id <= 255);
 
-    h264e_bs_put_golomb(bd, first_mb_in_slice);
-    h264e_bs_put_golomb(bd, slice_type);
-    h264e_bs_put_golomb(bd, pps_id);
+    minimp4_bs_put_golomb(bd, first_mb_in_slice);
+    minimp4_bs_put_golomb(bd, slice_type);
+    minimp4_bs_put_golomb(bd, pps_id);
     copy_bits(bs, bd);
+    return 1;
 }
 
 static int transcode_nalu(h264_sps_id_patcher_t *h, const unsigned char *src, int nalu_bytes, unsigned char *dst)
@@ -2133,9 +2320,9 @@ static int transcode_nalu(h264_sps_id_patcher_t *h, const unsigned char *src, in
     int payload_type = src[0] & 31;
 
     *dst = *src;
-    h264e_bs_init_bits(bd, dst + 1);
+    minimp4_bs_init_bits(bd, dst + 1);
     init_bits(bs, src + 1, nalu_bytes - 1);
-    h264e_bs_init_bits(bdt, dst + 1);
+    minimp4_bs_init_bits(bdt, dst + 1);
     init_bits(bst, src + 1, nalu_bytes - 1);
 
     switch(payload_type)
@@ -2163,15 +2350,16 @@ static int transcode_nalu(h264_sps_id_patcher_t *h, const unsigned char *src, in
     case 1:
     case 2:
     case 5:
-        patch_slice_header(h, bs, bd);
+        if (!patch_slice_header(h, bs, bd))
+            return 0;
         break;
     default:
         memcpy(dst, src, nalu_bytes);
         return nalu_bytes;
     }
 
-    nalu_bytes = 1 + h264e_bs_byte_align(bd) / 8;
-    h264e_bs_flush(bd);
+    nalu_bytes = 1 + minimp4_bs_byte_align(bd) / 8;
+    minimp4_bs_flush(bd);
 
     return nalu_bytes;
 }
@@ -2196,7 +2384,7 @@ static const uint8_t *find_start_code(const uint8_t *h264_data, int h264_data_by
         const uint8_t* found = (uint8_t*)memchr(p, 0, eof - p);
         p = found ? found : eof;
         while (p + zero_cnt < eof && !p[zero_cnt]) zero_cnt++;
-        if (zero_cnt >= 2 && p[zero_cnt] == 1)
+        if (zero_cnt >= 2 && p + zero_cnt < eof && p[zero_cnt] == 1)
         {
             *zcount = zero_cnt + 1;
             return p + zero_cnt + 1;
@@ -2346,10 +2534,12 @@ int mp4_h26x_write_nal(mp4_h26x_writer_t *h, const unsigned char *nal, int lengt
         // - assign unique ID's to different SPS and PPS
         // - assign same ID's to equal (except ID) SPS and PPS
         // - save all different SPS and PPS
-        nal1 = (unsigned char *)malloc(sizeof_nal*17/16 + 32);
+        // nal_put_esc() can expand the NAL by up to 4/3 (a 0x03 emulation-
+        // prevention byte after every two zero bytes) plus the 4-byte start code.
+        nal1 = (unsigned char *)malloc(sizeof_nal*4/3 + 32);
         if (!nal1)
             return MP4E_STATUS_NO_MEMORY;
-        nal2 = (unsigned char *)malloc(sizeof_nal*17/16 + 32);
+        nal2 = (unsigned char *)malloc(sizeof_nal*4/3 + 32);
         if (!nal2)
         {
             free(nal1);
@@ -2365,6 +2555,8 @@ exit_with_free:
         }
 
         sizeof_nal = transcode_nalu(&h->sps_patcher, nal2, sizeof_nal, nal1);
+        if (!sizeof_nal)
+            goto exit_with_free;
         sizeof_nal = nal_put_esc(nal2, nal1, sizeof_nal);
 
         switch (payload_type) {
@@ -2481,6 +2673,11 @@ static int minimp4_fgets(MP4D_demux_t *mp4)
 static unsigned minimp4_read(MP4D_demux_t *mp4, int nb, int *eof_flag)
 {
     uint32_t v = 0; int last_byte;
+    if (nb <= 0)
+    {
+        *eof_flag = 1;
+        return 0;
+    }
     switch (nb)
     {
     case 4: v = (v << 8) | minimp4_fgets(mp4);
@@ -2525,7 +2722,50 @@ static void my_fseek(MP4D_demux_t *mp4, boxsize_t pos, int *eof_flag)
 
 #define READ(n) read_payload(mp4, n, &payload_bytes, &eof_flag)
 #define SKIP(n) { boxsize_t t = MINIMP4_MIN(payload_bytes, n); my_fseek(mp4, t, &eof_flag); payload_bytes -= t; }
-#define MALLOC(t, p, size) p = (t)malloc(size); if (!(p)) { ERROR("out of memory"); }
+
+/**
+*   Several box handlers (stsc, stts, stco/co64, DSI/tag buffers, ...) use a
+*   count or size field read directly from the file as a malloc()/realloc()
+*   size, with no bound against how much data the file could actually back.
+*   Fuzzing the demuxer's open/parse path found multiple ~3GB and ~16GB
+*   allocation requests derived from a few hundred bytes of crafted input.
+*   Route every parse-time (re)allocation through one sanity ceiling instead
+*   of auditing (and re-auditing) each call site individually: no legitimate
+*   Hap MOV needs anywhere near this much memory for a single metadata
+*   table.
+*/
+enum { MINIMP4_MAX_ALLOC_BYTES = 256u * 1024u * 1024u };
+
+static void *minimp4_bounded_malloc(size_t size)
+{
+    if (size > MINIMP4_MAX_ALLOC_BYTES)
+        return NULL;
+    return malloc(size);
+}
+
+// Bounds-checked big-endian read from a buffer. Returns 0 (and does not
+// advance *p) when fewer than `nb` bytes remain before `end`.
+static unsigned int read_buf(const unsigned char **p, const unsigned char *end, int nb)
+{
+    unsigned int v = 0;
+    int i;
+    if (end - *p < nb)
+        return 0;
+    for (i = 0; i < nb; i++)
+        v = (v << 8) | *((*p)++);
+    return v;
+}
+
+static float fixedToFloat(int fixed, unsigned precision)
+{
+    return (float)((double)fixed / (double)(1u << precision));
+}
+
+// A malformed file can carry the same table box (stsc, stco/co64, ...)
+// twice for one track; re-running a MALLOC for a field that's already
+// populated would leak the earlier block. free() is a no-op on NULL, so
+// this is free for the (common) single-occurrence case.
+#define MALLOC(t, p, size) { free(p); p = (t)minimp4_bounded_malloc(size); if (!(p)) { ERROR("out of memory"); } }
 
 /*
 *   On error: release resources.
@@ -2603,13 +2843,15 @@ int MP4D_open(MP4D_demux_t *mp4, int (*read_callback)(int64_t offset, void *buff
             {BOX_hdlr, 0, 0},
             {BOX_meta, 0, 0},   // Android can produce meta box without 'FullBox' field, comment this line to simulate the bug
 #endif
-#if MP4D_TRACE_TIMESTAMPS
+            {BOX_tkhd, 1, 1},
+#if MP4D_TRACE_TIMESTAMPS || MP4D_TIMESTAMPS_SUPPORTED
             {BOX_stts, 0, 0},
-            {BOX_ctts, 0, 0},
+            {BOX_ctts, 1, 0},
 #endif
             {BOX_stz2, 0, 1},
             {BOX_stsz, 0, 1},
             {BOX_stsc, 0, 1},
+            {BOX_stss, 0, 1},
             {BOX_stco, 0, 1},
             {BOX_co64, 0, 1},
             {BOX_stsd, 0, 0},
@@ -2649,6 +2891,9 @@ int MP4D_open(MP4D_demux_t *mp4, int (*read_callback)(int64_t offset, void *buff
 #endif
 #if MP4D_HEVC_SUPPORTED
             {BOX_hvc1, BOX_ATOM},
+#endif
+#if MP4D_AV1_SUPPORTED
+            {BOX_av01, BOX_ATOM},
 #endif
             {BOX_udta, BOX_ATOM},
             {BOX_meta, BOX_ATOM},
@@ -2734,7 +2979,10 @@ broken_android_meta_hack:
                                 ERROR("broken file structure!");
                             }
                             stack[depth].bytes -= box_bytes;;
-                            depth++;
+                            if (++depth >= MAX_CHUNKS_DEPTH)
+                            {
+                                ERROR("too deep atoms nesting!");
+                            }
                             stack[depth].bytes = payload_bytes + 4; // +4 need for missing header
                             stack[depth].format = BOX_ATOM;
                             box_bytes = FullAtomVersionAndFlags;
@@ -2793,7 +3041,7 @@ broken_android_meta_hack:
                 TRACE(("Wrong %c%c%c%c box size: broken file?\n", (box_name >> 24)&255, (box_name >> 16)&255, (box_name >> 8)&255, box_name&255));
                 box_bytes = stack[depth].bytes;
                 box_name = 0;
-                payload_bytes = box_bytes - read_bytes;
+                payload_bytes = (box_bytes > (boxsize_t)read_bytes) ? box_bytes - read_bytes : 0;
             }
             stack[depth].bytes -= box_bytes;
         }
@@ -2805,9 +3053,39 @@ broken_android_meta_hack:
         case BOX_stsz:
             {
                 int size = 0;
-                uint32_t sample_size = READ(4);
+                uint32_t sample_size;
+                // Hardening fix: g_fullbox[]'s use_track_flag check only
+                // hard-aborts via RETURN_ERROR at depth > 0 -- at depth 0
+                // (this box appearing with no enclosing moov/trak) ERROR()
+                // just breaks out of that unrelated lookup loop and parsing
+                // continues into this case with tr still NULL. Fuzzer
+                // found this as a null-pointer deref from a lone top-level
+                // "stsz" box.
+                if (!tr)
+                    break;
+                sample_size = READ(4);
                 tr->sample_count = READ(4);
-                MALLOC(unsigned int*, tr->entry_size, tr->sample_count*4);
+                // The count is file-declared; READ() past the box end only sets eof_flag, so a
+                // few bytes could claim billions of entries (a fuzzer-found hang). Stored sizes
+                // can't outnumber what the payload holds.
+                {
+                    unsigned bits = box_name == BOX_stsz ? (sample_size ? 0 : 32) : (sample_size & 0xFF);
+                    if (bits)
+                    {
+                        uint64_t cap = (payload_bytes > (uint64_t)UINT_MAX * 8) ? UINT_MAX : (payload_bytes * 8 / bits);
+                        if (tr->sample_count > cap)
+                            tr->sample_count = (unsigned)cap;
+                    }
+                    // A constant size stores no entries: a sample takes at least one byte of the file.
+                    if (!bits && (uint64_t)tr->sample_count > (uint64_t)file_size)
+                        tr->sample_count = (unsigned)file_size;
+                }
+                // (uint64_t) cast: sample_count*4 as native 32-bit
+                // arithmetic can itself overflow/wrap before reaching
+                // minimp4_bounded_malloc's size check, allocating far
+                // fewer bytes than the loop below then writes -- a
+                // fuzzer-found heap-buffer-overflow.
+                MALLOC(unsigned int*, tr->entry_size, (uint64_t)tr->sample_count*4);
                 for (i = 0; i < tr->sample_count; i++)
                 {
                     if (box_name == BOX_stsz)
@@ -2833,6 +3111,11 @@ broken_android_meta_hack:
                                 tr->entry_size[i] = (size >> 4);
                             }
                             break;
+                        default:
+                            // Unknown field size: treat the sample as empty rather
+                            // than leave entry_size[i] uninitialized (CWE-908).
+                            tr->entry_size[i] = 0;
+                            break;
                         }
                     }
                 }
@@ -2840,8 +3123,14 @@ broken_android_meta_hack:
             break;
 
         case BOX_stsc:  //ISO/IEC 14496-12 Page 38. Section 8.18 - Sample To Chunk Box.
+            // Same depth-0 use_track_flag gap as BOX_stsz above.
+            if (!tr)
+                break;
             tr->sample_to_chunk_count = READ(4);
-            MALLOC(MP4D_sample_to_chunk_t*, tr->sample_to_chunk, tr->sample_to_chunk_count*sizeof(tr->sample_to_chunk[0]));
+            // Same file-declared count as stsz: 12 bytes per entry.
+            if (tr->sample_to_chunk_count > payload_bytes / 12)
+                tr->sample_to_chunk_count = (unsigned)(payload_bytes / 12);
+            MALLOC(MP4D_sample_to_chunk_t*, tr->sample_to_chunk, (uint64_t)tr->sample_to_chunk_count*sizeof(tr->sample_to_chunk[0]));
             for (i = 0; i < tr->sample_to_chunk_count; i++)
             {
                 tr->sample_to_chunk[i].first_chunk = READ(4);
@@ -2849,27 +3138,108 @@ broken_android_meta_hack:
                 SKIP(4);    // sample_description_index
             }
             break;
+        case BOX_stss:  //ISO/IEC 14496-12 Sync Sample Box.
+            // version/flags already consumed by g_fullbox (use_track_flag=1).
+            {
+                unsigned count;
+                // Same depth-0 use_track_flag gap as BOX_stsz/BOX_stsc above.
+                if (!tr)
+                    break;
+                count = READ(4);
+                // Same file-declared count as stsz/stsc: 4 bytes per entry.
+                if (count > payload_bytes / 4)
+                    count = (unsigned)(payload_bytes / 4);
+                tr->syncsamples_count = count;
+                MALLOC(unsigned int*, tr->syncsamples, (uint64_t)count * sizeof(unsigned int));
+                for (i = 0; i < count; i++)
+                {
+                    tr->syncsamples[i] = READ(4) - 1; // 1-based sample numbers
+                }
+            }
+            break;
 #if MP4D_TRACE_TIMESTAMPS || MP4D_TIMESTAMPS_SUPPORTED
         case BOX_stts:
             {
-                unsigned count = READ(4);
-                unsigned j, k = 0, ts = 0, ts_count = count;
+                unsigned count, j, k = 0, ts = 0, ts_capacity;
+                // Hardening fix: g_fullbox[] registers BOX_stts with
+                // use_track_flag=0 (no active-track requirement enforced
+                // before this case runs), but the MP4D_TIMESTAMPS_SUPPORTED
+                // branch below unconditionally writes through tr -- a
+                // top-level "stts" box with no enclosing trak (tr still
+                // NULL) reaches this with no track allocated yet. Fuzzer
+                // found this as a null-pointer deref from an 8-byte file.
+                if (!tr)
+                    break;
+                count = READ(4);
+                // Same file-declared count as stsz: 8 bytes per entry.
+                if (count > payload_bytes / 8)
+                    count = (unsigned)(payload_bytes / 8);
+                ts_capacity = count;
 #if MP4D_TIMESTAMPS_SUPPORTED
-                MALLOC(unsigned int*, tr->timestamp, ts_count*4);
-                MALLOC(unsigned int*, tr->duration, ts_count*4);
+                // (uint64_t) cast: same native-arithmetic-overflow gap as
+                // BOX_stsz's entry_size MALLOC above, on this box's own
+                // unbounded, file-declared count.
+                MALLOC(unsigned int*, tr->timestamp, (uint64_t)ts_capacity*4);
+                MALLOC(unsigned int*, tr->duration, (uint64_t)ts_capacity*4);
+                tr->timestamp_count = 0;
 #endif
 
                 for (i = 0; i < count; i++)
                 {
                     unsigned sc = READ(4);
                     int d =  READ(4);
+                    // A sample takes at least one byte of the file: a file-declared run of
+                    // billions of samples expanded into per-sample tables (a fuzzer-found hang).
+                    if ((uint64_t)k + sc > (uint64_t)file_size)
+                        sc = (unsigned)((uint64_t)file_size - k);
+                    uint64_t new_k = (uint64_t)k + sc; // avoid 32-bit wraparound below
                     TRACE(("sample %8d count %8d duration %8d\n", i, sc, d));
 #if MP4D_TIMESTAMPS_SUPPORTED
-                    if (k + sc > ts_count)
+                    if (new_k > ts_capacity)
                     {
-                        ts_count = k + sc;
-                        tr->timestamp = (unsigned int*)realloc(tr->timestamp, ts_count * sizeof(unsigned));
-                        tr->duration  = (unsigned int*)realloc(tr->duration,  ts_count * sizeof(unsigned));
+                        // sc is an attacker-controlled per-entry sample
+                        // count; k + sc as plain "unsigned" arithmetic can
+                        // wrap past ts_capacity, skipping this resize while
+                        // the write loop below still walks `sc` entries --
+                        // a fuzzer-found heap-buffer-overflow. Widening the
+                        // addition avoids the wrap.
+                        //
+                        // Growing to exactly new_k on every entry (rather
+                        // than with slack) meant a file with many entries
+                        // that each grow the running total by only a
+                        // little forced a full realloc -- and full copy --
+                        // on every single one: a fuzzer-found multi-second
+                        // "realloc thrashing" hang distinct from a single
+                        // oversized allocation. Double capacity instead
+                        // (still bounded to MINIMP4_MAX_ALLOC_BYTES, which
+                        // is what catches the ~16GB single-request case
+                        // fuzzing also found), same amortized-growth
+                        // rationale as std::vector.
+                        //
+                        // Checking the bound *before* reallocating matters
+                        // too: rejecting after the fact would mean
+                        // overwriting one perfectly good pointer (from the
+                        // MALLOC above) with the other realloc's NULL
+                        // result, leaking the one that had succeeded.
+                        // Leaving both pointers untouched on rejection lets
+                        // MP4D_close() free them normally, same as any
+                        // other error path.
+                        uint64_t new_capacity = (uint64_t)ts_capacity * 2;
+                        if (new_capacity < new_k)
+                            new_capacity = new_k;
+                        if (new_capacity * sizeof(unsigned) > MINIMP4_MAX_ALLOC_BYTES)
+                            new_capacity = MINIMP4_MAX_ALLOC_BYTES / sizeof(unsigned);
+                        if (new_capacity < new_k)
+                        {
+                            ERROR("out of memory");
+                        }
+                        ts_capacity = (unsigned)new_capacity;
+                        tr->timestamp = (unsigned int*)realloc(tr->timestamp, ts_capacity * sizeof(unsigned));
+                        tr->duration  = (unsigned int*)realloc(tr->duration,  ts_capacity * sizeof(unsigned));
+                        if (!tr->timestamp || !tr->duration)
+                        {
+                            ERROR("out of memory");
+                        }
                     }
                     for (j = 0; j < sc; j++)
                     {
@@ -2877,6 +3247,7 @@ broken_android_meta_hack:
                         tr->timestamp[k++] = ts;
                         ts += d;
                     }
+                    tr->timestamp_count = k;
 #endif
                 }
             }
@@ -2884,21 +3255,44 @@ broken_android_meta_hack:
         case BOX_ctts:
             {
                 unsigned count = READ(4);
-                for (i = 0; i < count; i++)
+                // Same file-declared count as stsz/stts: 8 bytes per entry.
+                if (count > payload_bytes / 8)
+                    count = (unsigned)(payload_bytes / 8);
+#if MP4D_TIMESTAMPS_SUPPORTED
+                if (tr && tr->timestamp && tr->timestamp_count)
                 {
-                    int sc = READ(4);
-                    int d =  READ(4);
-                    (void)sc;
-                    (void)d;
-                    TRACE(("sample %8d count %8d decoding to composition offset %8d\n", i, sc, d));
+                    unsigned j, k = 0;
+                    MALLOC(unsigned int*, tr->comp_timestamp, (uint64_t)tr->timestamp_count * sizeof(unsigned int));
+                    tr->comp_timestamp_count = tr->timestamp_count;
+                    for (i = 0; i < count && k < tr->timestamp_count; i++)
+                    {
+                        unsigned sc = READ(4);
+                        int d = READ(4);
+                        // Bound an entry's sample run to what stts actually declared,
+                        // so a malformed ctts can't walk past the arrays.
+                        if ((uint64_t)k + sc > tr->timestamp_count)
+                            sc = tr->timestamp_count - k;
+                        for (j = 0; j < sc; j++)
+                        {
+                            tr->comp_timestamp[k] = tr->timestamp[k] + d;
+                            k++;
+                        }
+                    }
                 }
+#endif
             }
             break;
 #endif
         case BOX_stco:  //ISO/IEC 14496-12 Page 39. Section 8.19 - Chunk Offset Box.
         case BOX_co64:
+            // Same depth-0 use_track_flag gap as BOX_stsz above.
+            if (!tr)
+                break;
             tr->chunk_count = READ(4);
-            MALLOC(MP4D_file_offset_t*, tr->chunk_offset, tr->chunk_count*sizeof(MP4D_file_offset_t));
+            // Same file-declared count as stsz: 4 or 8 bytes per entry.
+            if (tr->chunk_count > payload_bytes / (box_name == BOX_co64 ? 8 : 4))
+                tr->chunk_count = (unsigned)(payload_bytes / (box_name == BOX_co64 ? 8 : 4));
+            MALLOC(MP4D_file_offset_t*, tr->chunk_offset, (uint64_t)tr->chunk_count*sizeof(MP4D_file_offset_t));
             for (i = 0; i < tr->chunk_count; i++)
             {
                 tr->chunk_offset[i] = READ(4);
@@ -2926,6 +3320,9 @@ broken_android_meta_hack:
             break;
 
         case BOX_mdhd:
+            // Same depth-0 use_track_flag gap as BOX_stsz above.
+            if (!tr)
+                break;
             SKIP(((FullAtomVersionAndFlags >> 24) == 1) ? 8 + 8 : 4 + 4);
             tr->timescale = READ(4);
             tr->duration_hi = ((FullAtomVersionAndFlags >> 24) == 1) ? READ(4) : 0;
@@ -2940,9 +3337,37 @@ broken_android_meta_hack:
             // the rest of this box is skipped by default ...
             break;
 
+        case BOX_tkhd:
+            // Same depth-0 use_track_flag gap as BOX_stsz above.
+            if (!tr)
+                break;
+            // version/flags already consumed by g_fullbox (use_track_flag=1).
+            SKIP(((FullAtomVersionAndFlags >> 24) == 1) ? 8 + 8 : 4 + 4);  // creation + modification time
+            SKIP(4 + 4);                                                    // track_ID + reserved
+            SKIP(((FullAtomVersionAndFlags >> 24) == 1) ? 8 : 4);           // duration
+            SKIP(4 + 4);                                                    // reserved[2]
+            SKIP(2 + 2 + 2 + 2);                                            // layer + alternate_group + volume + reserved
+            tr->matrix[0] = fixedToFloat((int)READ(4), 16);
+            tr->matrix[1] = fixedToFloat((int)READ(4), 16);
+            tr->matrix[2] = fixedToFloat((int)READ(4), 30);
+            tr->matrix[3] = fixedToFloat((int)READ(4), 16);
+            tr->matrix[4] = fixedToFloat((int)READ(4), 16);
+            tr->matrix[5] = fixedToFloat((int)READ(4), 30);
+            tr->matrix[6] = fixedToFloat((int)READ(4), 16);
+            tr->matrix[7] = fixedToFloat((int)READ(4), 16);
+            tr->matrix[8] = fixedToFloat((int)READ(4), 30);
+            tr->width  = fixedToFloat((int)READ(4), 16);
+            tr->height = fixedToFloat((int)READ(4), 16);
+            break;
+
         case BOX_hdlr:
-            if (tr) // When this box is within 'meta' box, the track may not be avaialable
+            if (tr) // When this box is within 'meta' box, the track may not be available
             {
+                // Without this check the trak/mdia/minf/hdlr could overwrite our trak/mdia/hdlr.
+                if (tr->handler_type == MP4D_HANDLER_TYPE_VIDE || tr->handler_type == MP4D_HANDLER_TYPE_SOUN)
+                {
+                    break; // Skip
+                }
                 SKIP(4); // pre_defined
                 tr->handler_type = READ(4);
             }
@@ -2979,6 +3404,7 @@ broken_android_meta_hack:
             {
                 ERROR("broken file structure!");
             }
+            tr->sample_entry = box_name;
             SKIP(6*1 + 2/*Base SampleEntry*/);
             break;
 
@@ -2987,6 +3413,7 @@ broken_android_meta_hack:
             {
                 ERROR("broken file structure!");
             }
+            tr->sample_entry = box_name;
 #if MP4D_INFO_SUPPORTED
             SKIP(6*1+2/*Base SampleEntry*/  + 4*2);
             tr->SampleDescription.audio.channelcount = READ(2);
@@ -2998,14 +3425,17 @@ broken_android_meta_hack:
             break;
 
 #if MP4D_AVC_SUPPORTED
+        case BOX_hvc1:  // HEVCSampleEntry extends VisualSampleEntry (grouped with avc1)
         case BOX_avc1:  // AVCSampleEntry extends VisualSampleEntry
 //         case BOX_avc2:   - no test
 //         case BOX_svc1:   - no test
         case BOX_mp4v:
+        case BOX_av01:  // AV1SampleEntry extends VisualSampleEntry ('av1C' inside)
             if (!tr)
             {
                 ERROR("broken file structure!");
             }
+            tr->sample_entry = box_name;
 #if MP4D_INFO_SUPPORTED
             SKIP(6*1 + 2/*Base SampleEntry*/ + 2 + 2 + 4*3);
             tr->SampleDescription.video.width  = READ(2);
@@ -3025,12 +3455,35 @@ broken_android_meta_hack:
             //      BOX_esds
             break;
 
+        case BOX_esds:
+            // Store the raw ESDS payload offset/size so callers can re-read the
+            // descriptor; the box is still descended into as OD for DSI parsing.
+            if (!tr)
+                break;
+            if (!tr->esds_offset && payload_bytes)
+            {
+                tr->esds_offset = (unsigned)mp4->read_pos;
+                tr->esds_bytes = (unsigned)payload_bytes;
+            }
+            break;
+
         case BOX_avcC:  // AVCDecoderConfigurationRecord()
             // hack: AAC-specific DSI field reused (for it have same purpoose as sps/pps)
             // TODO: check this hack if BOX_esds co-exist with BOX_avcC
+            // Hardening fix: unlike its sibling cases (mp4s/mp4a/avc1/mp4v),
+            // this one had no tr-null guard at all -- a lone top-level
+            // "avcC" box reaches this with tr still NULL.
+            if (!tr)
+                break;
             tr->object_type_indication = MP4_OBJECT_TYPE_AVC;
-            tr->dsi = (unsigned char*)malloc((size_t)box_bytes);
-            tr->dsi_bytes = (unsigned)box_bytes;
+            free(tr->dsi);
+            tr->dsi = NULL;
+            tr->dsi_bytes = 0;
+            tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
+            if (!tr->dsi)
+            {
+                ERROR("out of memory");
+            }
             {
                 int spspps;
                 unsigned char *p = tr->dsi;
@@ -3041,34 +3494,148 @@ broken_android_meta_hack:
                 //bit(6) reserved =
                 unsigned int lengthSizeMinusOne = READ(1) & 3;
 
-                (void)configurationVersion;
-                (void)AVCProfileIndication;
-                (void)profile_compatibility;
-                (void)AVCLevelIndication;
-                (void)lengthSizeMinusOne;
+                tr->CodecDescription.avc1.configurationVersion = (unsigned char)configurationVersion;
+                tr->CodecDescription.avc1.AVCProfileIndication = (unsigned char)AVCProfileIndication;
+                tr->CodecDescription.avc1.profile_compatibility = (unsigned char)profile_compatibility;
+                tr->CodecDescription.avc1.AVCLevelIndication = (unsigned char)AVCLevelIndication;
+                tr->CodecDescription.avc1.lengthSizeMinusOne = (unsigned char)lengthSizeMinusOne;
 
                 for (spspps = 0; spspps < 2; spspps++)
                 {
-                    unsigned int numOfSequenceParameterSets= READ(1);
+                    unsigned int numOfSequenceParameterSets = READ(1);
                     if (!spspps)
                     {
                          numOfSequenceParameterSets &= 31;  // clears 3 msb for SPS
                     }
+                    if ((size_t)(p - tr->dsi) >= (size_t)box_bytes)
+                        break;
                     *p++ = numOfSequenceParameterSets;
                     for (i = 0; i < numOfSequenceParameterSets; i++)
                     {
                         unsigned k, sequenceParameterSetLength = READ(2);
+                        if ((size_t)(p - tr->dsi) + 2 > (size_t)box_bytes)
+                            break;
                         *p++ = sequenceParameterSetLength >> 8;
                         *p++ = sequenceParameterSetLength ;
-                        for (k = 0; k < sequenceParameterSetLength; k++)
+                        for (k = 0; k < sequenceParameterSetLength && (size_t)(p - tr->dsi) < (size_t)box_bytes; k++)
                         {
                             *p++ = READ(1);
                         }
                     }
                 }
+                tr->dsi_bytes = (unsigned)(p - tr->dsi);
             }
             break;
 #endif  // MP4D_AVC_SUPPORTED
+
+#if MP4D_HEVC_SUPPORTED
+        case BOX_hvcC:  // HEVCDecoderConfigurationRecord()
+            // hack: AAC-specific DSI field reused (for it have same purpose as sps/pps)
+            if (!tr)
+                break;
+            tr->object_type_indication = MP4_OBJECT_TYPE_HEVC;
+            free(tr->dsi);
+            tr->dsi = NULL;
+            tr->dsi_bytes = 0;
+            tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
+            if (!tr->dsi)
+            {
+                ERROR("out of memory");
+            }
+            {
+                // Copy the whole HEVCDecoderConfigurationRecord into dsi.
+                unsigned char *p = tr->dsi;
+                while (payload_bytes > 0)
+                {
+                    *p++ = (unsigned char)READ(1);
+                }
+                tr->dsi_bytes = (unsigned)(p - tr->dsi);
+            }
+            {
+                // Parse the fixed 22-byte HEVC configuration header.
+                const unsigned char *p = tr->dsi;
+                const unsigned char *end = tr->dsi + tr->dsi_bytes;
+                if (end - p >= 22)
+                {
+                    unsigned char profile_info;
+                    unsigned char fr;
+                    tr->CodecDescription.hvc1.configuration_version = (unsigned char)read_buf(&p, end, 1);
+                    profile_info = (unsigned char)read_buf(&p, end, 1);
+                    tr->CodecDescription.hvc1.general_profile_space = profile_info >> 6;
+                    tr->CodecDescription.hvc1.general_tier_flag = (profile_info >> 5) & 1;
+                    tr->CodecDescription.hvc1.general_profile_idc = profile_info & 31;
+                    tr->CodecDescription.hvc1.general_profile_compatibility_flags = read_buf(&p, end, 4);
+                    for (i = 0; i < 6; i++)
+                        tr->CodecDescription.hvc1.general_constraint_indicator_flags[i] = (unsigned char)read_buf(&p, end, 1);
+                    tr->CodecDescription.hvc1.general_level_idc = (unsigned char)read_buf(&p, end, 1);
+                    tr->CodecDescription.hvc1.min_spatial_segmentation_idc = (unsigned short)(read_buf(&p, end, 2) & 4095);
+                    tr->CodecDescription.hvc1.parallelismType = (unsigned short)(read_buf(&p, end, 1) & 3);
+                    tr->CodecDescription.hvc1.chroma_format_idc = (unsigned short)(read_buf(&p, end, 1) & 3);
+                    tr->CodecDescription.hvc1.bit_depth_luma_minus8 = (unsigned short)(read_buf(&p, end, 1) & 7);
+                    tr->CodecDescription.hvc1.bit_depth_chroma_minus8 = (unsigned short)(read_buf(&p, end, 1) & 7);
+                    tr->CodecDescription.hvc1.avg_frame_rate = (unsigned short)read_buf(&p, end, 2);
+                    fr = (unsigned char)read_buf(&p, end, 1);
+                    tr->CodecDescription.hvc1.constant_frame_rate = fr >> 6;
+                    tr->CodecDescription.hvc1.num_temporal_layers = (fr >> 3) & 7;
+                    tr->CodecDescription.hvc1.temporal_id_nested = (fr >> 2) & 1;
+                    tr->CodecDescription.hvc1.length_size_minus1 = fr & 3;
+                }
+            }
+            break;
+#endif  // MP4D_HEVC_SUPPORTED
+
+#if MP4D_AV1_SUPPORTED
+        case BOX_av1C:  // AV1CodecConfigurationRecord()
+            // hack: AAC-specific DSI field reused (it holds the av1C record).
+            // AV1 has no MPEG-4 systems object_type_indication; the codec is
+            // identified by the 'av01' sample entry instead, so we leave
+            // object_type_indication untouched and expose config via dsi.
+            if (!tr)
+                break;
+            free(tr->dsi);
+            tr->dsi = NULL;
+            tr->dsi_bytes = 0;
+            tr->dsi = (unsigned char*)minimp4_bounded_malloc((size_t)box_bytes);
+            if (!tr->dsi)
+            {
+                ERROR("out of memory");
+            }
+            {
+                // Copy the whole AV1CodecConfigurationRecord into dsi.
+                unsigned char *p = tr->dsi;
+                while (payload_bytes > 0)
+                {
+                    *p++ = (unsigned char)READ(1);
+                }
+                tr->dsi_bytes = (unsigned)(p - tr->dsi);
+            }
+            {
+                // Parse the fixed 4-byte AV1CodecConfigurationRecord header.
+                const unsigned char *p = tr->dsi;
+                const unsigned char *end = tr->dsi + tr->dsi_bytes;
+                if (end - p >= 4)
+                {
+                    unsigned char b0 = (unsigned char)read_buf(&p, end, 1);
+                    unsigned char b1 = (unsigned char)read_buf(&p, end, 1);
+                    unsigned char b2 = (unsigned char)read_buf(&p, end, 1);
+                    unsigned char b3 = (unsigned char)read_buf(&p, end, 1);
+                    tr->CodecDescription.av1.marker = b0 >> 7;
+                    tr->CodecDescription.av1.version = b0 & 0x7f;
+                    tr->CodecDescription.av1.seq_profile = b1 >> 5;
+                    tr->CodecDescription.av1.seq_level_idx_0 = b1 & 0x1f;
+                    tr->CodecDescription.av1.seq_tier_0 = b2 >> 7;
+                    tr->CodecDescription.av1.high_bitdepth = (b2 >> 6) & 1;
+                    tr->CodecDescription.av1.twelve_bit = (b2 >> 5) & 1;
+                    tr->CodecDescription.av1.monochrome = (b2 >> 4) & 1;
+                    tr->CodecDescription.av1.chroma_subsampling_x = (b2 >> 3) & 1;
+                    tr->CodecDescription.av1.chroma_subsampling_y = (b2 >> 2) & 1;
+                    tr->CodecDescription.av1.chroma_sample_position = b2 & 3;
+                    tr->CodecDescription.av1.initial_presentation_delay_present = (b3 >> 4) & 1;
+                    tr->CodecDescription.av1.initial_presentation_delay_minus_one = b3 & 0xf;
+                }
+            }
+            break;
+#endif  // MP4D_AV1_SUPPORTED
 
         case OD_ESD:
             {
@@ -3091,7 +3658,13 @@ broken_android_meta_hack:
             }
 
         case OD_DCD:        //ISO/IEC 14496-1 Page 28. Section 8.6.5 - DecoderConfigDescriptor.
-            assert(tr);     // ensured by g_fullbox[] check
+            // g_fullbox[] doesn't actually gate OD_DCD/OD_DSI (that table
+            // covers ISOBMFF full boxes, not MPEG-4 object descriptors), so
+            // a DecoderConfigDescriptor/DecSpecificInfo can be reached with
+            // no active track (asserts are compiled out under NDEBUG) --
+            // hardening fix for a fuzzer-found null-pointer deref.
+            if (!tr)
+                break;
             tr->object_type_indication = READ(1);
 #if MP4D_INFO_SUPPORTED
             tr->stream_type = READ(1) >> 2;
@@ -3103,10 +3676,18 @@ broken_android_meta_hack:
             break;
 
         case OD_DSI:        //ISO/IEC 14496-1 Page 28. Section 8.6.5 - DecoderConfigDescriptor.
-            assert(tr);     // ensured by g_fullbox[] check
+            if (!tr)
+                break;
             if (!tr->dsi && payload_bytes)
             {
-                MALLOC(unsigned char*, tr->dsi, (int)payload_bytes);
+                // (uint64_t) cast, not (int): truncating a large
+                // payload_bytes to int before minimp4_bounded_malloc's
+                // size check can produce a small (or, if negative,
+                // implementation-defined-but-typically-huge-when-
+                // reinterpreted-as-size_t) allocation while the write loop
+                // below still walks the untruncated payload_bytes count --
+                // a fuzzer-found heap-buffer-overflow.
+                MALLOC(unsigned char*, tr->dsi, (uint64_t)payload_bytes);
                 for (i = 0; i < payload_bytes; i++)
                 {
                     tr->dsi[i] = minimp4_read(mp4, 1, &eof_flag);    // These bytes available due to check above
@@ -3133,7 +3714,9 @@ broken_android_meta_hack:
 #else
             SKIP(4 + 4 + 4 + 4);
 #endif
-            MALLOC(unsigned char*, *ptag, (unsigned)payload_bytes + 1);
+            // (uint64_t) cast: same truncate-before-size-check gap as
+            // OD_DSI's dsi buffer above.
+            MALLOC(unsigned char*, *ptag, (uint64_t)payload_bytes + 1);
             for (i = 0; payload_bytes != 0; i++)
             {
                 (*ptag)[i] = READ(1);
@@ -3149,7 +3732,7 @@ broken_android_meta_hack:
             // 4 tracks for movie file,
             // 3-5 tracks for scalable audio (CELP+AAC)
             // and up to 50 tracks for BSAC scalable audio
-            void *mem = realloc(mp4->track, (mp4->track_count + 1)*sizeof(MP4D_track_t));
+            void *mem = realloc(mp4->track, (uint64_t)(mp4->track_count + 1)*sizeof(MP4D_track_t));
             if (!mem)
             {
                 // if realloc fails, it does not deallocate old pointer!
@@ -3212,14 +3795,55 @@ broken_android_meta_hack:
 */
 static int sample_to_chunk(MP4D_track_t *tr, unsigned nsample, unsigned *nfirst_sample_in_chunk)
 {
-    unsigned chunk_group = 0, nc;
-    unsigned sum = 0;
+    unsigned chunk_group, nc, sum;
     *nfirst_sample_in_chunk = 0;
-    if (tr->chunk_count <= 1)
+    if (tr->chunk_count == 0)
+    {
+        // Hardening fix: a track can declare samples (stsz) with no chunk
+        // offset table (missing/empty stco/co64) in a malformed file. The
+        // original "<= 1" fast path treated this the same as the legitimate
+        // single-chunk case and returned chunk 0, which made callers index
+        // into a chunk_offset array that was never allocated.
+        return -1;
+    }
+    if (tr->chunk_count == 1)
     {
         return 0;
     }
-    for (nc = 0; nc < tr->chunk_count; nc++)
+    if (!tr->sample_to_chunk || tr->sample_to_chunk_count == 0)
+    {
+        // Hardening fix: a track can have a stco/co64 (chunk_count > 1)
+        // with no stsc box at all (tr->sample_to_chunk NULL), or a stsc
+        // box declaring zero entries. The loop below dereferences
+        // tr->sample_to_chunk[chunk_group] unconditionally on its very
+        // first iteration regardless of tr->sample_to_chunk_count --
+        // fuzzer found the NULL case as a null-pointer deref.
+        return -1;
+    }
+
+    // Sequential demuxing queries nsample in strictly increasing order,
+    // once per sample -- rescanning from nc=0 every time (the original
+    // behavior, and its own "TODO: this can be calculated once per file"
+    // above) makes a full demux O(chunk_count * sample_count). Fuzzing
+    // found this as a multi-second hang from a crafted file with a
+    // large-but-not-otherwise-invalid chunk count. Resume from the last
+    // call's stopping point whenever this query doesn't need to look
+    // earlier than it did.
+    if (nsample >= tr->stc_cache_sum && tr->stc_cache_nc < tr->chunk_count)
+    {
+        chunk_group = tr->stc_cache_group;
+        nc = tr->stc_cache_nc;
+        sum = tr->stc_cache_sum;
+        *nfirst_sample_in_chunk = sum;
+    }
+    else
+    {
+        chunk_group = 0;
+        nc = 0;
+        sum = 0;
+    }
+
+    for (; nc < tr->chunk_count; nc++)
     {
         if (chunk_group + 1 < tr->sample_to_chunk_count     // stuck at last entry till EOF
             && nc + 1 ==    // Chunks counted starting with '1'
@@ -3230,29 +3854,79 @@ static int sample_to_chunk(MP4D_track_t *tr, unsigned nsample, unsigned *nfirst_
 
         sum += tr->sample_to_chunk[chunk_group].samples_per_chunk;
         if (nsample < sum)
+        {
+            tr->stc_cache_group = chunk_group;
+            tr->stc_cache_nc = nc + 1;
+            tr->stc_cache_sum = sum;
             return nc;
+        }
 
-        // TODO: this can be calculated once per file
         *nfirst_sample_in_chunk = sum;
+    }
+
+    tr->stc_cache_group = chunk_group;
+    tr->stc_cache_nc = nc;
+    tr->stc_cache_sum = sum;
+    return -1;
+}
+
+/**
+*   Find the nearest sync sample, given a sample.
+*   The sync sample is less or equal the given sample.
+*   Returns the sync sample index, or -1 when there is none.
+*/
+static int nearest_sync_sample(MP4D_track_t *tr, unsigned nsample)
+{
+    int i;
+    for (i = (int)tr->syncsamples_count - 1; i >= 0; i--)
+    {
+        if (nsample >= tr->syncsamples[i])
+            return (int)tr->syncsamples[i];
     }
     return -1;
 }
 
 // Exported API function
-MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned ntrack, unsigned nsample, unsigned *frame_bytes, unsigned *timestamp, unsigned *duration)
+MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned ntrack, unsigned nsample, unsigned *frame_bytes, unsigned *dts, unsigned *pts, unsigned *duration, int *is_sync)
 {
     MP4D_track_t *tr = mp4->track + ntrack;
     unsigned ns;
     int nchunk = sample_to_chunk(tr, nsample, &ns);
     MP4D_file_offset_t offset;
 
-    if (nchunk < 0)
+    if (nchunk < 0 || !tr->chunk_offset || !tr->entry_size)
     {
+        // Hardening fix: chunk_count/sample_count and their matching
+        // chunk_offset/entry_size arrays are set together within a single
+        // box handler, but a malformed file can hit that handler's
+        // out-of-memory ERROR() path (e.g. a duplicate stco/stsz declaring
+        // an oversized count the second time around) after already
+        // free()-ing the previous, valid allocation -- and, at depth 0,
+        // ERROR() doesn't actually abort the parse (see the box handlers'
+        // own comments on this), so a later chunk_count/sample_count can
+        // end up numerically valid while its array stayed NULL. Fuzzer
+        // found this as a null-pointer deref.
         *frame_bytes = 0;
         return 0;
     }
 
-    offset = tr->chunk_offset[nchunk];
+    // Resuming from a per-track cache the same way sample_to_chunk() does
+    // above: summing entry_size from the chunk's first sample up to
+    // `nsample` on every single call makes a demux with a few large chunks
+    // (e.g. one giant chunk holding every sample) O(chunk_size^2) even
+    // though sample_to_chunk() itself never has to rescan in that case.
+    // Fuzzing found this as a multi-second hang distinct from (and not
+    // fixed by) the sample_to_chunk() memoization.
+    if (tr->fo_cache_valid && nsample == tr->fo_cache_nsample + 1 && ns <= tr->fo_cache_nsample)
+    {
+        offset = tr->fo_cache_offset;
+        ns = nsample;
+    }
+    else
+    {
+        offset = tr->chunk_offset[nchunk];
+    }
+
     for (; ns < nsample; ns++)
     {
         offset += tr->entry_size[ns];
@@ -3260,24 +3934,57 @@ MP4D_file_offset_t MP4D_frame_offset(const MP4D_demux_t *mp4, unsigned ntrack, u
 
     *frame_bytes = tr->entry_size[ns];
 
-    if (timestamp)
+    tr->fo_cache_valid = 1;
+    tr->fo_cache_nsample = nsample;
+    tr->fo_cache_offset = offset + tr->entry_size[ns];
+
+    if (dts)
     {
 #if MP4D_TIMESTAMPS_SUPPORTED
-        *timestamp = tr->timestamp[ns];
+        // Hardening fix: a track can have samples (from stsz) but no stts
+        // box at all, leaving tr->timestamp/tr->duration NULL from the
+        // MP4D_track_t's zero-init; or a malformed file's stsz sample_count
+        // can simply exceed the total sample count its own stts box
+        // declared, leaving `ns` past the end of both arrays even though
+        // they're non-NULL. Fuzzer found both as reads on a malformed file.
+        *dts = (tr->timestamp && ns < tr->timestamp_count) ? tr->timestamp[ns] : 0;
 #else
-        *timestamp = 0;
+        *dts = 0;
+#endif
+    }
+    if (pts)
+    {
+#if MP4D_TIMESTAMPS_SUPPORTED
+        // Prefer the composition timestamp (dts + ctts offset) when present.
+        *pts = (tr->comp_timestamp && ns < tr->comp_timestamp_count) ? tr->comp_timestamp[ns]
+             : (tr->timestamp && ns < tr->timestamp_count) ? tr->timestamp[ns] : 0;
+#else
+        *pts = 0;
 #endif
     }
     if (duration)
     {
 #if MP4D_TIMESTAMPS_SUPPORTED
-        *duration = tr->duration[ns];
+        *duration = (tr->duration && ns < tr->timestamp_count) ? tr->duration[ns] : 0;
 #else
         *duration = 0;
 #endif
     }
+    if (is_sync)
+    {
+        int nearest = nearest_sync_sample(tr, nsample);
+        *is_sync = (nearest >= 0 && (unsigned)nearest == nsample);
+    }
 
     return offset;
+}
+
+// Exported API function
+unsigned MP4D_nearest_sync_frame(const MP4D_demux_t *mp4, unsigned ntrack, unsigned nsample)
+{
+    MP4D_track_t *tr = mp4->track + ntrack;
+    int nearest = nearest_sync_sample(tr, nsample);
+    return nearest < 0 ? 0 : (unsigned)nearest;
 }
 
 #define FREE(x) if (x) {free(x); x = NULL;}
@@ -3292,9 +3999,11 @@ void MP4D_close(MP4D_demux_t *mp4)
 #if MP4D_TIMESTAMPS_SUPPORTED
         FREE(tr->timestamp);
         FREE(tr->duration);
+        FREE(tr->comp_timestamp);
 #endif
         FREE(tr->sample_to_chunk);
         FREE(tr->chunk_offset);
+        FREE(tr->syncsamples);
         FREE(tr->dsi);
     }
     FREE(mp4->track);
@@ -3317,6 +4026,8 @@ static int skip_spspps(const unsigned char *p, int nbytes, int nskip)
         if (k > nbytes - 2)
             return -1;
         segmbytes = p[k]*256 + p[k+1];
+        if ((int)segmbytes > nbytes - k - 2)
+            return -1;   // segment data would run past the end of the buffer
         k += 2 + segmbytes;
     }
     return k;
@@ -3326,31 +4037,42 @@ static const void *MP4D_read_spspps(const MP4D_demux_t *mp4, unsigned int ntrack
 {
     int sps_count, skip_bytes;
     int bytepos = 0;
-    unsigned char *p = mp4->track[ntrack].dsi;
+    int dsi_bytes;
+    unsigned char *p;
     if (ntrack >= mp4->track_count)
         return NULL;
+    p = mp4->track[ntrack].dsi;
     if (mp4->track[ntrack].object_type_indication != MP4_OBJECT_TYPE_AVC)
         return NULL;    // SPS/PPS are specific for AVC format only
+    dsi_bytes = (int)mp4->track[ntrack].dsi_bytes;
 
     if (pps_flag)
     {
         // Skip all SPS
+        if (bytepos >= dsi_bytes)
+            return NULL;
         sps_count = p[bytepos++];
-        skip_bytes = skip_spspps(p+bytepos, mp4->track[ntrack].dsi_bytes - bytepos, sps_count);
+        skip_bytes = skip_spspps(p+bytepos, dsi_bytes - bytepos, sps_count);
         if (skip_bytes < 0)
             return NULL;
         bytepos += skip_bytes;
     }
 
     // Skip sps/pps before the given target
+    if (bytepos >= dsi_bytes)
+        return NULL;
     sps_count = p[bytepos++];
     if (nsps >= sps_count)
         return NULL;
-    skip_bytes = skip_spspps(p+bytepos, mp4->track[ntrack].dsi_bytes - bytepos, nsps);
+    skip_bytes = skip_spspps(p+bytepos, dsi_bytes - bytepos, nsps);
     if (skip_bytes < 0)
         return NULL;
     bytepos += skip_bytes;
+    if (bytepos + 2 > dsi_bytes)
+        return NULL;
     *sps_bytes = p[bytepos]*256 + p[bytepos+1];
+    if (bytepos + 2 + *sps_bytes > dsi_bytes)
+        return NULL;   // declared SPS/PPS length exceeds the DSI buffer
     return p + bytepos + 2;
 }
 
