@@ -237,6 +237,12 @@ extern "C" RETRO_API bool detonate_load_game_async(const retro_game_info *game)
     return true;
 }
 extern "C" RETRO_API int detonate_load_status() { return menu_load_status(); }
+extern "C" RETRO_API void detonate_run_audio()
+{
+    // Do not queue extra silence while paused, loading or between songs.
+    if (loaded && !music_ispaused() && music_isplaying())
+        music_run();
+}
 RETRO_API bool retro_load_game(const retro_game_info *game)
 {
     if (!detonate_load_game_async(game))
@@ -314,6 +320,9 @@ RETRO_API void retro_run()
 #endif
         ImGui_ImplLibretro_NewFrame();
         menus_run();
+        // Apply this frame's controls, then submit audio before rasterization
+        // and the frontend's video callback can delay it.
+        music_run();
 #ifdef DETONATE_HW
         if (hardware)
         {
@@ -346,9 +355,12 @@ RETRO_API void retro_run()
                 video_cb(framebuffer.data(), width, height, width * sizeof(uint32_t));
         }
     }
-    else if (video_cb)
-        video_cb(nullptr, width, height, width * sizeof(uint32_t));
-    music_run();
+    else
+    {
+        music_run();
+        if (video_cb)
+            video_cb(nullptr, width, height, width * sizeof(uint32_t));
+    }
 }
 RETRO_API void retro_reset() { music_setposition_async(0); }
 RETRO_API size_t retro_serialize_size() { return 0; }

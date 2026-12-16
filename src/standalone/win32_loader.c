@@ -7,6 +7,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <mmsystem.h>
+#include <intrin.h>
 #include "libretro.h"
 #if defined(DETONATE_GL33) || defined(DETONATE_GLES2)
 #define DETONATE_HW
@@ -24,10 +25,12 @@ CORE_API(DECLARE)
 #undef DECLARE
 static bool(RETRO_CALLCONV *core_load_async)(const struct retro_game_info *);
 static int(RETRO_CALLCONV *core_load_status)(void);
+static void(RETRO_CALLCONV *core_run_audio)(void);
 
 enum
 {
     AUDIO_SLOTS = 16,
+    AUDIO_RESERVE_TICKS = 5, /* ~83 ms at 60 Hz, including the partially played header. */
     PATH_CHARS = 32768
 };
 typedef struct pointer_event
@@ -44,7 +47,7 @@ static HGDIOBJ old_bitmap;
 static BYTE *framebuffer;
 static HWAVEOUT audio;
 static WAVEHDR audio_headers[AUDIO_SLOTS];
-static unsigned audio_capacity, audio_slot, audio_frames, video_frames;
+static unsigned audio_capacity, audio_tick_frames, audio_slot, audio_frames, video_frames;
 static struct retro_system_av_info av;
 static struct retro_keyboard_callback keyboard;
 static BOOL initialized, loaded, running, hidden, fullscreen, keys[RETROK_LAST];
@@ -72,10 +75,14 @@ static void discard(void *p)
 
 static void copy_bytes(void *to, const void *from, SIZE_T count)
 {
+#if defined(__i386__) || defined(__x86_64__)
+    __movsb(to, from, count); /* Bulk copy without importing CRT memcpy. */
+#else
     volatile BYTE *d = to;
     const volatile BYTE *s = from;
     while (count--)
         *d++ = *s++;
+#endif
 }
 static void report(const WCHAR *message)
 {
@@ -362,7 +369,10 @@ static void toggle_fullscreen(void)
 }
 static void clear_letterbox(HDC dc, const RECT *client)
 {
-    int saved = SaveDC(dc);
+    int saved;
+    if (bitmap && EqualRect(client, &viewport))
+        return;
+    saved = SaveDC(dc);
     if (!saved)
     {
         failure = L"Unable to save video clipping state.";
@@ -398,13 +408,27 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM l
 #endif
         GetClientRect(hwnd, &client);
         clear_letterbox(dc, &client);
-        if (bitmap)
+        if (bitmap && !IsRectEmpty(&viewport) && !IsIconic(hwnd))
         {
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, NULL);
-            if (!StretchBlt(dc, viewport.left, viewport.top, viewport.right - viewport.left, viewport.bottom - viewport.top,
-                            memory_dc, 0, 0, av.geometry.base_width, av.geometry.base_height, SRCCOPY) &&
-                !IsIconic(hwnd))
+            int w = viewport.right - viewport.left, h = viewport.bottom - viewport.top;
+            BOOL ok;
+            if (w == (int)av.geometry.base_width && h == (int)av.geometry.base_height)
+                ok = BitBlt(dc, viewport.left, viewport.top, w, h, memory_dc, 0, 0, SRCCOPY);
+            else
+            {
+                /* Halftoning a fullscreen frame can exceed an audio tick.
+                 * Keep filtering when shrinking so thin glyphs stay legible. */
+                if (w < (int)av.geometry.base_width)
+                {
+                    SetStretchBltMode(dc, HALFTONE);
+                    SetBrushOrgEx(dc, 0, 0, NULL);
+                }
+                else
+                    SetStretchBltMode(dc, COLORONCOLOR);
+                ok = StretchBlt(dc, viewport.left, viewport.top, w, h, memory_dc, 0, 0,
+                                av.geometry.base_width, av.geometry.base_height, SRCCOPY);
+            }
+            if (!ok)
                 failure = L"Unable to present video.";
         }
         EndPaint(hwnd, &paint);
@@ -598,20 +622,28 @@ static void RETRO_CALLCONV video(const void *pixels, unsigned width, unsigned he
         return;
     }
     GdiFlush(); /* Finish pending GDI reads before writing the DIB's memory. */
-    for (row = 0; row < height; ++row)
-        copy_bytes(framebuffer + row * width * 4, (const BYTE *)pixels + row * pitch, width * 4);
+    if (pitch == width * 4)
+        copy_bytes(framebuffer, pixels, height * pitch);
+    else
+        for (row = 0; row < height; ++row)
+            copy_bytes(framebuffer + row * width * 4, (const BYTE *)pixels + row * pitch, width * 4);
     ++video_frames;
 }
-static size_t RETRO_CALLCONV samples(const int16_t *pcm, size_t frames)
+static unsigned queued_audio(void)
 {
     unsigned i, queued = 0;
-    WAVEHDR *header = &audio_headers[audio_slot];
     for (i = 0; i < AUDIO_SLOTS; ++i)
     {
         WAVEHDR *item = &audio_headers[i];
         if ((item->dwFlags & WHDR_PREPARED) && !(item->dwFlags & WHDR_DONE))
             queued += item->dwBufferLength / 4;
     }
+    return queued;
+}
+static size_t RETRO_CALLCONV samples(const int16_t *pcm, size_t frames)
+{
+    unsigned queued = queued_audio();
+    WAVEHDR *header = &audio_headers[audio_slot];
     if ((header->dwFlags & WHDR_PREPARED) && !(header->dwFlags & WHDR_DONE))
         return 0;
     if (frames > audio_capacity - queued)
@@ -638,6 +670,22 @@ static size_t RETRO_CALLCONV samples(const int16_t *pcm, size_t frames)
     audio_slot = (audio_slot + 1) % AUDIO_SLOTS;
     audio_frames += (unsigned)frames;
     return frames;
+}
+static void refill_audio(unsigned minimum_ticks)
+{
+    unsigned i, target = AUDIO_RESERVE_TICKS * audio_tick_frames;
+    if (!core_run_audio || queued_audio() >= minimum_ticks * audio_tick_frames)
+        return;
+    if (target > audio_capacity)
+        target = audio_capacity;
+    /* Bound the work even if the decoder is slower than playback. */
+    for (i = 0; running && !failure && i < AUDIO_RESERVE_TICKS && queued_audio() < target; ++i)
+    {
+        unsigned before = audio_frames;
+        core_run_audio();
+        if (audio_frames == before)
+            break;
+    }
 }
 static BOOL load(const WCHAR *path)
 {
@@ -726,6 +774,7 @@ static BOOL start(void)
 #undef LOAD
     core_load_async = (void *)GetProcAddress(library, "detonate_load_game_async");
     core_load_status = (void *)GetProcAddress(library, "detonate_load_status");
+    core_run_audio = (void *)GetProcAddress(library, "detonate_run_audio");
     if (!core_load_status)
         core_load_async = NULL;
     if (core_retro_api_version() != RETRO_API_VERSION)
@@ -808,6 +857,7 @@ static BOOL start(void)
         return FALSE;
     }
     audio_capacity = format.nSamplesPerSec / 10; /* At most 100 ms in flight. */
+    audio_tick_frames = (unsigned)(av.timing.sample_rate / av.timing.fps);
     for (i = 0; i < AUDIO_SLOTS; ++i)
     {
         audio_headers[i].lpData = allocate(audio_capacity * 4);
@@ -965,15 +1015,30 @@ void __cdecl detonate_entry(void)
         while (running && (!frame_limit || ready_frames < frame_limit) && !failure)
         {
             MSG message;
-            while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE))
+            double remaining;
+            unsigned count;
+            /* Service input while waiting, but check the clock even if mouse
+             * messages keep arriving. Only retro_run consumes queued clicks. */
+            for (count = 0; count < 64 && PeekMessageW(&message, NULL, 0, 0, PM_REMOVE); ++count)
             {
                 if (message.message == WM_QUIT)
                     running = FALSE;
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            if (!running)
+            if (!running || failure)
                 break;
+            QueryPerformanceCounter(&counter);
+            remaining = deadline - (double)counter.QuadPart;
+            if (remaining > 0 && !*pending_file)
+            {
+                DWORD timeout = (DWORD)(remaining * 1000.0 / (double)frequency.QuadPart) + 1;
+                if (MsgWaitForMultipleObjectsEx(0, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
+                    failure = L"Unable to wait for window input.";
+                continue;
+            }
+            if (remaining < -interval || *pending_file)
+                deadline = (double)counter.QuadPart;
             if (*pending_file)
             {
                 initial_load = FALSE;
@@ -981,9 +1046,13 @@ void __cdecl detonate_entry(void)
                     report(L"Unable to open dropped file.");
                 *pending_file = 0;
             }
-            if (failure)
+            /* Normally retro_run supplies the next tick. If presentation or
+             * input ran long, restore the full reserve before drawing too. */
+            refill_audio(AUDIO_RESERVE_TICKS - 1);
+            if (failure || !running)
                 break;
             core_retro_run();
+            refill_audio(AUDIO_RESERVE_TICKS);
 #ifdef DETONATE_HW
             if (use_gl && !failure)
                 present_gl();
@@ -1012,17 +1081,6 @@ void __cdecl detonate_entry(void)
                 UpdateWindow(window);
             }
             deadline += interval;
-            for (;;)
-            {
-                double remaining;
-                QueryPerformanceCounter(&counter);
-                remaining = deadline - (double)counter.QuadPart;
-                if (remaining <= 0)
-                    break;
-                Sleep((DWORD)(remaining * 1000.0 / (double)frequency.QuadPart) + 1);
-            }
-            if ((double)counter.QuadPart - deadline > interval)
-                deadline = (double)counter.QuadPart;
         }
         if (frame_limit && !failure && (video_frames != frames || !audio_frames))
             failure = L"Core did not deliver video and audio.";

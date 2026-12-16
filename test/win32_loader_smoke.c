@@ -3,6 +3,7 @@
 #include "standalone/win32_loader.c"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static unsigned text_value, text_count, releases;
 static void check(BOOL ok, const char *what)
@@ -37,6 +38,13 @@ static void check_letterbox(void)
     check(PtVisible(dc, 20, 10), "restore clipping before drawing the frame");
     SelectObject(dc, old); DeleteObject(bitmap); DeleteDC(dc); bitmap = NULL;
 }
+static unsigned refill_calls;
+static void RETRO_CALLCONV audio_tick(void)
+{
+    static const int16_t pcm[735 * 2] = {0};
+    ++refill_calls;
+    samples(pcm, 735);
+}
 static void check_audio(void)
 {
     WAVEFORMATEX format = {0};
@@ -57,9 +65,33 @@ static void check_audio(void)
     check(samples(pcm, 1) == 0 && !failure, "full queue backpressure");
     check(waveOutReset(audio) == MMSYSERR_NOERROR, "reset audio on content change");
     check(waveOutPause(audio) == MMSYSERR_NOERROR, "pause reset device");
+    running = TRUE;
+    audio_tick_frames = 735;
+    check(samples(pcm, 735) == 735, "normal frame supplies one audio tick");
+    refill_audio(AUDIO_RESERVE_TICKS);
+    check(queued_audio() == 735, "older cores keep normal frame pacing");
+    core_run_audio = audio_tick;
+    refill_audio(AUDIO_RESERVE_TICKS - 1);
+    check(queued_audio() == AUDIO_RESERVE_TICKS * 735 && refill_calls == AUDIO_RESERVE_TICKS - 1,
+        "recover a depleted queue before drawing without extra video frames");
+    refill_audio(AUDIO_RESERVE_TICKS);
+    check(refill_calls == AUDIO_RESERVE_TICKS - 1, "no speculative decoding above reserve");
+    check(waveOutReset(audio) == MMSYSERR_NOERROR && !queued_audio(), "reset clears the reserve");
+    check(waveOutPause(audio) == MMSYSERR_NOERROR, "pause before testing the normal frame budget");
+    unsigned ready = (AUDIO_RESERVE_TICKS - 1) * 735;
+    check(samples(pcm, ready) == ready, "queue has room for the next tick");
+    refill_audio(AUDIO_RESERVE_TICKS - 1);
+    check(queued_audio() == ready, "normal frame gets to supply its own tick");
+    refill_audio(AUDIO_RESERVE_TICKS);
+    check(queued_audio() == ready + 735, "restore the reserve after a slow draw");
+    check(waveOutReset(audio) == MMSYSERR_NOERROR, "clear the refilled queue");
+    check(waveOutPause(audio) == MMSYSERR_NOERROR, "pause before short writes");
     check(samples(pcm, 100) == 100 && !failure, "audio resumes after reset");
     for (i = 0; i < AUDIO_SLOTS - 1; ++i) check(samples(pcm, 100) == 100, "fill ring with short writes");
     check(samples(pcm, 100) == 0, "in-flight ring slot never overwritten");
+    refill_calls = 0;
+    refill_audio(AUDIO_RESERVE_TICKS);
+    check(refill_calls == 1 && !failure, "stop refilling immediately on backpressure");
     check(waveOutRestart(audio) == MMSYSERR_NOERROR, "resume playback");
     /* Device startup/completion latency varies, particularly with shared or
        virtual endpoints. Wait for completion instead of assuming 250 ms. */
@@ -69,7 +101,7 @@ static void check_audio(void)
     }
     check(i < 300 && !failure, "completed header reused");
     discard(pcm); cleanup();
-    puts("WinMM backpressure, reset and buffer reuse checks passed.");
+    puts("WinMM refill, backpressure, reset and buffer reuse checks passed.");
 }
 int main(int argc, char **argv)
 {
@@ -129,6 +161,8 @@ int main(int argc, char **argv)
     check(!failure && video_frames == 1 && output[0] == 1 && output[8] == 7 && output[14] == 12,
         "pitched top-down XRGB frame excludes row padding");
     video(NULL, 2, 2, 8); check(video_frames == 1, "duplicate frame retained");
+    video(pixels, 2, 2, 8);
+    check(!failure && video_frames == 2 && !memcmp(output, pixels, sizeof(output)), "packed frame copies in full");
     video(pixels, 2, 2, 4); check(failure != NULL, "short pitch rejected"); failure = NULL;
     video(RETRO_HW_FRAME_BUFFER_VALID, 2, 2, 8); check(failure != NULL, "hardware frame rejected"); failure = NULL;
     release_input(); DestroyWindow(window);

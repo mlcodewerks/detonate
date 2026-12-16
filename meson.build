@@ -153,6 +153,15 @@ if host_machine.system() == 'windows' and not get_option('standalone').disabled(
     override_options: ['b_lto=false', 'b_sanitize=none', 'b_coverage=false'],
     win_subsystem: 'windows', install: true,
     install_dir: join_paths(meson.project_source_root(), 'compile_dir'))
+  native_smoke = executable('win32-loader-smoke', 'test/win32_loader_smoke.c',
+    include_directories: inc, dependencies: native_deps,
+    c_args: ['-Wno-missing-field-initializers'])
+  # The separate --audio mode requires a WinMM playback device.
+  test('win32-loader', native_smoke)
+  core_smoke = executable('libretro-smoke', 'test/libretro_smoke.cpp',
+    include_directories: inc, link_with: core, dependencies: zlib,
+    cpp_args: ['-DRETRO_IMPORT_SYMBOLS'], link_args: link_flags)
+  test('libretro', core_smoke, args: [meson.project_source_root()], timeout: 120)
 elif host_machine.system() != 'windows'
   sdl3 = dependency('sdl3', version: '>=3.2.0', required: get_option('standalone'))
   if sdl3.found()

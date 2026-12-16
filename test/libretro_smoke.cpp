@@ -27,6 +27,8 @@ static unsigned visualization_mode = 1;
 static bool pointer_pressed = false;
 static int pointer_x = 0, pointer_y = 0;
 static uint64_t audio_energy = 0;
+static size_t audio_frames = 0;
+static unsigned input_polls = 0;
 static bool environment(unsigned command, void *data)
 {
     switch (command)
@@ -55,11 +57,12 @@ static void video(const void *data, unsigned w, unsigned h, size_t pitch)
 }
 static size_t audio(const int16_t *samples, size_t frames)
 {
+    audio_frames += frames;
     for (size_t i = 0; i < frames * 2; ++i)
         audio_energy += std::abs(int(samples[i]));
     return frames;
 }
-static void poll() {}
+static void poll() { ++input_polls; }
 static int16_t input(unsigned, unsigned device, unsigned, unsigned id)
 {
     if (device != RETRO_DEVICE_POINTER)
@@ -163,6 +166,11 @@ int main(int argc, char **argv)
     retro_game_info game = {path.c_str(), nullptr, 0, nullptr};
     check(retro_load_game(&game), "content reload");
     run_frames();
+    const auto polls_before = input_polls;
+    audio_frames = audio_energy = 0;
+    detonate_run_audio();
+    check(audio_frames == 735 && audio_energy > 0, "standalone refill supplies one playing tick");
+    check(input_polls == polls_before && video_frames == expected_frames, "refill skips input and rendering");
     pointer_x = 45;
     pointer_y = 25;
     pointer_pressed = true;
@@ -171,6 +179,9 @@ int main(int argc, char **argv)
     audio_energy = 0;
     run_frame();
     check(audio_energy == 0, "one-frame pointer click pauses without extra input frames");
+    audio_frames = 0;
+    detonate_run_audio();
+    check(!audio_frames, "refill does not queue extra silence while paused");
     pointer_pressed = true;
     run_frame();
     retro_set_input_state(nullptr);
